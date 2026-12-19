@@ -1,0 +1,37 @@
+listen = "127.0.0.1:8080"
+database = "data/sub2api.db"
+max_body_bytes = 16777216
+timeout_seconds = 300
+
+[[groups]]
+id = 1
+name = "Default"
+rate_multiplier = 1.0
+allow_media = false
+
+[[accounts]]
+name = "openai-primary"
+platform = "openai"
+base_url = "https://api.openai.com/v1"
+secret_env = "OPENAI_API_KEY"
+groups = [1]
+concurrency = 8
+priority = 0
+models = { "gpt-4.1-mini" = "gpt-4.1-mini", "fast" = "gpt-4.1-mini" }
+
+# Optional additional upstream accounts, using the same group.
+# [[accounts]]
+# name = "claude"
+# platform = "anthropic"
+# base_url = "https://api.anthropic.com/v1"
+# secret_env = "ANTHROPIC_API_KEY"
+# groups = [1]
+# models = { "sonnet" = "claude-sonnet-4-5" }
+#
+# [[accounts]]
+# name = "google"
+# platform = "gemini"
+# base_url = "https://generativelanguage.googleapis.com/v1beta"
+# secret_env = "GEMINI_API_KEY"
+# groups = [1]
+# models = { "flash" = "gemini-2.5-flash" }

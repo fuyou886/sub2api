@@ -4,6 +4,8 @@
 
 # Sub2API
 
+**[Rust gateway and console](rust/README.md)** · Standalone single-node implementation in this fork. The original Go and Vue deployment is documented below.
+
 [![Go](https://img.shields.io/badge/Go-1.27.0-00ADD8.svg)](https://golang.org/)
 [![Vue](https://img.shields.io/badge/Vue-3.4+-4FC08D.svg)](https://vuejs.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15+-336791.svg)](https://www.postgresql.org/)

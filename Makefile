@@ -57,3 +57,12 @@ test-frontend:
 
 test-frontend-critical:
 	@pnpm --dir frontend exec vitest run $(FRONTEND_CRITICAL_VITEST)
+
+.PHONY: build-rust test-rust
+build-rust:
+	cd rust && cargo build --release --locked
+
+test-rust:
+	cd rust && cargo fmt --check
+	cd rust && cargo clippy --locked --all-targets -- -D warnings
+	cd rust && cargo test --locked

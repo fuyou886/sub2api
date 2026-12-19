@@ -4,6 +4,8 @@
 
 # Sub2API
 
+**[Rust 网关与控制台](rust/README.md)** · 本分支提供可独立部署的 Rust 单机版本。下文仍为原版 Go 和 Vue 的部署文档。
+
 [![Go](https://img.shields.io/badge/Go-1.27.0-00ADD8.svg)](https://golang.org/)
 [![Vue](https://img.shields.io/badge/Vue-3.4+-4FC08D.svg)](https://vuejs.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15+-336791.svg)](https://www.postgresql.org/)

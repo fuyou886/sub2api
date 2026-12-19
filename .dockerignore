@@ -83,3 +83,8 @@ deploy/redis_data/
 .claude/
 issues/
 CLAUDE.md
+
+# Rust local secrets and build outputs
+rust/config.toml
+rust/target/
+rust/data/

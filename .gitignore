@@ -166,3 +166,10 @@ issues/
 .vite/
 # 本地闭源插件开发目录及构建产物不进入 Sub2API 仓库
 /plugins/
+
+# Native Rust service
+/rust/target/
+/rust/data/
+/rust/config.toml
+!/rust/tests/
+!/rust/tests/**
