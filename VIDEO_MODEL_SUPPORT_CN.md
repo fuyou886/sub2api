@@ -69,6 +69,7 @@ Grok 媒体模型:
 - 总价 = 每秒价 × 时长(秒) × 数量，见 `billing_service.go` 的 `CalculateVideoCost`
   （注释：按秒计费，与 xAI 口径一致；默认价 480p=0.05、720p=0.07、1.5 480p=0.08/720p=0.14/1080p=0.25）
 - migration 172 明确：`groups.video_price_*` = USD/s 每秒单价
+- 默认时长 8 秒（1~15 秒），见 video_billing_resolution.go
 
 ### 2) 渠道级可配「按次」
 - `channel_model_pricing.billing_mode` 可选 token / per_request / image / video
@@ -76,7 +77,6 @@ Grok 媒体模型:
   - video: units = videoCount × durationSeconds，按秒
 - 代码证据: `backend/internal/service/openai_gateway_usage.go`
   `// 渠道 per_request/image 定价保持"按请求次数"口径（价格由管理员按次配置），不乘视频时长。`
-  另有 `units := float64(videoCount); if resolved.Mode == BillingModeVideo { units = float64(videoCount * durationSeconds) }`
 - 渠道 per_request 还支持 tier_label（如分辨率）分层按次价（GetRequestTierPrice）
 - 注意: 分组级视频价优先于渠道价；要用渠道按次价，分组 video 价需留空/不配
 
@@ -104,3 +104,46 @@ Grok 媒体模型:
 
 见 README 的 Method 4: Build from Source
 (Go + Node.js/pnpm 构建前端 -> 内嵌 dist -> 构建后端; PostgreSQL 15+, Redis 7+)
+
+## 附录一：人民币参考价（按 $1≈¥7.2 折算，仅供参考）
+
+计费系统内部货币是 USD ($)，没有内置人民币价格表；CNY 仅用于支付模块（支付宝/微信等充值订单）。
+以下是默认视频价的折算：
+
+| 模型 | 分辨率 | 默认 USD/s | ≈CNY/s | 8秒(默认时长) ≈CNY/条 |
+|---|---|---|---|---|
+| grok-imagine-video | 480p | 0.05 | 0.36 | 2.88 |
+| grok-imagine-video | 720p | 0.07 | 0.50 | 4.03 |
+| grok-imagine-video-1.5 | 480p | 0.08 | 0.58 | 4.61 |
+| grok-imagine-video-1.5 | 720p | 0.14 | 1.01 | 8.06 |
+| grok-imagine-video-1.5 | 1080p | 0.25 | 1.80 | 14.40 |
+
+- 公式: 费用 = USD/s × 时长(秒) × 数量; 默认时长 8 秒 (1~15 秒); 再乘分组/视频倍率。
+- 想用人民币口径: 可以把分组倍率(rate_multiplier)设为汇率(如 7.2)，但显示符号仍是 $。
+- 按次价(渠道 per_request)没有默认值，由管理员自定，无人民币价。
+
+## 附录二：网上第三方人民币价格表（公开网页搜到，非 sub2api 官方）
+
+极客智坊 GeekAI（docs.geekai.co / geekai.co/models/grok-video）
+
+| 模型 | 480p | 720p | 1080p |
+|---|---|---|---|
+| grok-imagine-video-1.5 | ¥0.6/s | ¥1.05/s | ¥1.875/s |
+| grok-imagine-video | ¥0.375/s | ¥0.525/s | — |
+
+- 参考图 ¥0.075/张；「高可用速度优先」渠道 8 折（例: 1.5 720p 5 秒 = 1.05×5×0.8 ≈ ¥4.2）
+
+ToAPIs（toapis.cn）
+
+| 模型 | 480p | 720p | 1080p |
+|---|---|---|---|
+| grok-imagine-video-1.5 (Official) | ¥0.448/s | ¥0.784/s | ¥1.40/s |
+| grok-imagine-video (Official) | ¥0.28/s 起 | — | — |
+
+- 1.5 原价 ¥0.56/¥0.98/¥1.75（8折后如上）；输入图 ¥0.056/张
+
+BiWu.Ai（biwu.ai，人民币展示，汇率日期 2026-12-19）
+
+- grok-imagine-video: ¥0.34~0.47/s（对应 480p $0.05/s、720p $0.07/s）
+
+> 注: 这些是第三方中转站自己的标价，不是 sub2api 官方价，也不是 xAI 官方人民币价。
