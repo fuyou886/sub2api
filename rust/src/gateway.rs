@@ -165,7 +165,9 @@ async fn relay(app: App, addr: SocketAddr, req: Request) -> Result<Response> {
         .filter(|i| {
             let a = &app.config.accounts[*i];
             a.groups.contains(&group.id)
-                && route.accepts(a.platform)
+                && (route.accepts(a.platform)
+                    || (route.path == "chat/completions"
+                        && matches!(a.platform, Platform::Gemini | Platform::Anthropic)))
                 && a.models.contains_key(&model)
                 && bound.as_ref().is_none_or(|name| name == &a.name)
         })
@@ -213,9 +215,19 @@ async fn relay(app: App, addr: SocketAddr, req: Request) -> Result<Response> {
         let a = &app.config.accounts[i];
         let target = &a.models[&model];
         ticket.account(&a.name);
+        let bridge = if !route.accepts(a.platform) {
+            Some(crate::chat::Chat::new(
+                &payload, a.platform, &model, target,
+            )?)
+        } else {
+            None
+        };
+        let upstream_path = bridge
+            .as_ref()
+            .map_or_else(|| route.target(target), |b| b.path.clone());
         let mut builder = app.client.request(
             parts.method.clone(),
-            format!("{}/{}", a.base_url, route.target(target)),
+            format!("{}/{}", a.base_url, upstream_path),
         );
         if a.platform == Platform::Anthropic {
             builder = builder.header(
@@ -251,7 +263,14 @@ async fn relay(app: App, addr: SocketAddr, req: Request) -> Result<Response> {
         if let Some(v) = headers.get(header::ACCEPT) {
             builder = builder.header(header::ACCEPT, v);
         }
-        let request = payload.attach(&route, builder, target)?;
+        let request = if let Some(chat) = &bridge {
+            if chat.google && chat.stream {
+                builder = builder.query(&[("alt", "sse")]);
+            }
+            builder.json(&chat.body)
+        } else {
+            payload.attach(&route, builder, target)?
+        };
         let upstream = match request.send().await {
             Ok(r) => r,
             Err(e) => {
@@ -326,6 +345,29 @@ async fn relay(app: App, addr: SocketAddr, req: Request) -> Result<Response> {
             if let Some(v) = upstream.headers().get(name) {
                 response = response.header(name, v);
             }
+        }
+        if let Some(chat) = bridge {
+            if binary || chat.stream != sse {
+                return Err(UPSTREAM);
+            }
+            if sse {
+                return response
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .header("x-accel-buffering", "no")
+                    .body(chat.stream_body(upstream, permit, ticket))
+                    .map_err(|_| INTERNAL);
+            }
+            let bytes = collect(upstream).await?;
+            let value: Value = serde_json::from_slice(&bytes).map_err(|_| UPSTREAM)?;
+            let mut usage = Usage::default();
+            usage.observe(&value);
+            let json = chat.complete(&value, usage)?;
+            ticket.observed(usage);
+            ticket.finish(status.as_u16()).await?;
+            return response
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json))
+                .map_err(|_| INTERNAL);
         }
         if (sse || binary) && route.task_kind().is_some() {
             if !binary || !route.path.ends_with("/content") {

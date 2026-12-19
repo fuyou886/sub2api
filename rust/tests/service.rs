@@ -76,6 +76,34 @@ async fn upstream(uri: Uri, h: HeaderMap, body: Bytes) -> Response {
         return Json(json!({"id":"job-1","status":"succeeded"})).into_response();
     }
     let data: Value = serde_json::from_slice(&body).unwrap();
+    if data["system"] == "Answer briefly" {
+        assert_eq!(path, "/v1/messages");
+        assert_eq!(data["messages"][0], json!({"role":"user","content":"test"}));
+        assert_eq!(data["max_tokens"], 12);
+        assert_eq!(data["model"], "internal-claude");
+        if data["stream"] == true {
+            let events = [
+                json!({"type":"message_start","message":{"usage":{"input_tokens":7}}}),
+                json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}),
+                json!({"type":"message_stop"}),
+            ];
+            return event_response(&events);
+        }
+        return Json(json!({"content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":7,"output_tokens":3}})).into_response();
+    }
+    if data["systemInstruction"]["parts"][0]["text"] == "Answer briefly" {
+        assert_eq!(data["contents"][0]["parts"][0]["text"], "test");
+        assert_eq!(data["generationConfig"]["maxOutputTokens"], 12);
+        let event = json!({"candidates":[{"content":{"parts":[{"thought":true,"text":"hidden"},{"text":"hello"}]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3}});
+        if path.ends_with(":streamGenerateContent") {
+            assert_eq!(uri.query(), Some("alt=sse"));
+            return event_response(&[event]);
+        }
+        assert_eq!(path, "/v1beta/models/gemini-flash:generateContent");
+        return Json(event).into_response();
+    }
     if data["stream"] == true {
         let slow = data["slow"] == true;
         let parts = async_stream::stream! {
@@ -632,4 +660,76 @@ fn configuration_fails_closed() {
     ] {
         assert!(Config::parse(&example.replace(from, to)).is_err(), "{to}");
     }
+}
+
+fn event_response(events: &[Value]) -> Response {
+    let data: String = events
+        .iter()
+        .map(|v| format!("data: {v}\r\n\r\n"))
+        .collect();
+    let stream = async_stream::stream! {
+        for part in data.as_bytes().chunks(7){
+            yield Ok::<_,std::io::Error>(Bytes::copy_from_slice(part));
+        }
+    };
+    (
+        [("content-type", "text/event-stream")],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+#[tokio::test]
+async fn native_text_models_also_serve_chat_clients() {
+    let f = Fixture::start().await;
+    let k = f.key(json!({})).await;
+    for model in ["sonnet", "flash"] {
+        let chat = |stream| {
+            f.post(
+                "/v1/chat/completions",
+                &k,
+                json!({
+                    "model":model,"stream":stream,"max_completion_tokens":12,
+                    "stream_options":{"include_usage":true},
+                    "messages":[{"role":"system","content":"Answer briefly"},
+                    {"role":"user","content":[{"type":"text","text":"test"}]}]
+                }),
+            )
+        };
+        let data = ok(chat(false)).await;
+        assert_eq!(data["model"], model);
+        assert_eq!(data["choices"][0]["message"]["content"], "hello");
+        assert_eq!(data["choices"][0]["finish_reason"], "stop");
+        assert_eq!(data["usage"]["total_tokens"], 10);
+        let response = chat(true).send().await.unwrap().text().await.unwrap();
+        assert!(response.ends_with("data: [DONE]\n\n"));
+        assert!(!response.contains("hidden"));
+        let parts: Vec<Value> = response
+            .lines()
+            .filter_map(|s| s.strip_prefix("data: "))
+            .filter(|line| *line != "[DONE]")
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(parts[0]["choices"][0]["delta"]["role"], "assistant");
+        assert_eq!(parts[1]["choices"][0]["delta"]["content"], "hello");
+        assert_eq!(parts[2]["choices"][0]["finish_reason"], "stop");
+        assert_eq!(parts[3]["usage"]["total_tokens"], 10);
+        assert!(
+            parts
+                .iter()
+                .all(|event| event["id"] == parts[0]["id"] && event["model"] == model)
+        );
+    }
+    let usage = ok(f.get("/v1/usage", &k)).await;
+    assert_eq!(usage["usage"]["total"]["total_tokens"], 40);
+    check(
+        f.post(
+            "/v1/chat/completions",
+            &k,
+            json!({"model":"flash","messages":[],"tools":[]}),
+        ),
+        400,
+    )
+    .await;
+    assert_eq!(f.count(), 4);
 }

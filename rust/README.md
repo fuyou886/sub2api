@@ -2,7 +2,7 @@
 
 这是 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api/tree/fd2cd2e02eb9d99059b4f32a175a044f060eb21f) 的独立 Rust 服务，沿用原仓库 [LGPL-3.0 许可证](../LICENSE)。当前覆盖单机网关、部分管理接口和中文控制台。运行时无需 Go、Node、PostgreSQL 或 Redis。原 Go 后端和 Vue 前端保留在仓库中，可继续按原方式部署。
 
-**迁移范围**　Rust 使用独立 SQLite 库。请先并行测试，保留原服务和数据库。原版的全部 Vue 接口、支付回调、第三方登录、厂商专有订阅客户端、跨协议消息转换、WebSocket、批量图片作业和多节点调度仍需原服务。不能将旧 PostgreSQL 连接串写进本服务的 database 字段。
+**迁移范围**　Rust 使用独立 SQLite 库。请先并行测试，保留原服务和数据库。原版的全部 Vue 接口、支付回调、第三方登录、厂商专有订阅客户端、完整的跨协议工具调用、WebSocket、批量图片作业和多节点调度仍需原服务。不能将旧 PostgreSQL 连接串写进本服务的 database 字段。
 
 ## 本地启动
 
@@ -45,7 +45,9 @@ unset KEY
 | grok | Chat、图片、`/v1/videos`、视频生成、编辑、延长、状态与内容、`/v1/tts`、`/v1/stt`、搜索 | `https://api.x.ai/v1` |
 | seedance | 创建、查询、删除 `/api/v3/contents/generations/tasks`，兼容 v3、v1 及无版本前缀 | `https://ark.cn-beijing.volces.com/api/v3` |
 
-上游须支持对应的原生请求格式。分组设置 `allow_media = true` 后才可转发图像与视频。下游可用 Bearer、`x-api-key` 或 `x-goog-api-key`。仅 Gemini 原生路径兼容查询参数 key，建议使用请求头，避免密钥出现在代理日志中。上游凭据由服务端独立注入。访问控制使用直连对端 IP，部署在反向代理后请在代理层执行真实客户端 IP 限制。
+OpenAI Chat 客户端也可通过 `/v1/chat/completions` 调用配置中的 Claude 和 Gemini 文本别名。支持多轮纯文本、开头的 system 和 developer 消息、输出上限、采样参数、停止序列、非流式 JSON 和流式 SSE。流式客户端可设置 `stream_options.include_usage`。此转换只处理单个候选结果，工具调用、图片输入等请使用对应的原生接口。
+
+其余入口使用上游原生请求格式。分组设置 `allow_media = true` 后才可转发图像与视频。下游可用 Bearer、`x-api-key` 或 `x-goog-api-key`。仅 Gemini 原生路径兼容查询参数 key，建议使用请求头，避免密钥出现在代理日志中。上游凭据由服务端独立注入。访问控制使用直连对端 IP，部署在反向代理后请在代理层执行真实客户端 IP 限制。
 
 ### 使用原版账号导出文件
 
