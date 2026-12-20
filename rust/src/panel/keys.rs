@@ -96,54 +96,44 @@ impl Changes {
     }
 }
 
-fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
+fn row(r: &AnyRow) -> Result<Value> {
     let mut value: Value =
-        serde_json::from_str(&r.get::<_, String>(2)?).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    value["id"] = json!(r.get::<_, i64>(0)?);
-    value["key"] = json!(r.get::<_, String>(1)?);
-    value["quota_used"] = json!(dollars(r.get(3)?));
-    value["created_at"] = json!(iso(r.get(4)?));
+        serde_json::from_str(&r.try_get::<String, _>(2)?).map_err(|_| INTERNAL)?;
+    value["id"] = json!(r.try_get::<i64, _>(0)?);
+    value["key"] = json!(r.try_get::<String, _>(1)?);
+    value["quota_used"] = json!(dollars(r.try_get(3)?));
+    value["created_at"] = json!(iso(r.try_get(4)?));
     Ok(value)
 }
-fn detail(c: &Connection, user: i64, id: i64) -> Result<Value> {
-    Ok(c.query_row(
-        "SELECT id,hint,policy,used,created FROM api_keys WHERE user_id=? AND id=?
-            AND deleted=0",
-        params![user, id],
-        row,
-    )?)
+async fn detail(c: &mut AnyConnection, user: i64, id: i64) -> Result<Value> {
+    row(&query(
+        "SELECT id,hint,policy,used,created FROM api_keys WHERE user_id=$1 AND id=$2 AND deleted=0",
+    )
+    .bind(user)
+    .bind(id)
+    .fetch_one(c)
+    .await?)
 }
 pub(super) async fn list(
     State(app): State<App>,
     Extension(user): Extension<User>,
     Query(page): Query<Page>,
 ) -> Reply {
-    app.db
-        .run(move |db| {
-            let n = db.query_row(
-                "SELECT count(*) FROM api_keys WHERE user_id=? AND deleted=0",
-                [user.id],
-                |r| r.get(0),
-            )?;
-            let mut stmt = db.prepare(
-                "SELECT id,hint,policy,used,created FROM api_keys WHERE user_id=? AND
-            deleted=0 ORDER BY id DESC LIMIT ? OFFSET ?",
-            )?;
-            let items = stmt
-                .query_map(params![user.id, page.size(), page.offset()], row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(page.reply(items, n))
-        })
-        .await
+    let n = query_scalar("SELECT count(*) FROM api_keys WHERE user_id=$1 AND deleted=0")
+        .bind(user.id)
+        .fetch_one(&app.db.pool)
+        .await?;
+    let items=query("SELECT id,hint,policy,used,created FROM api_keys WHERE user_id=$1 AND deleted=0 ORDER BY id DESC LIMIT $2 OFFSET $3")
+        .bind(user.id).bind(page.size()).bind(page.offset()).fetch_all(&app.db.pool).await?;
+    Ok(page.reply(items.iter().map(row).collect::<Result<_>>()?, n))
 }
 pub(super) async fn show(
     State(app): State<App>,
     Extension(user): Extension<User>,
     Path(id): Path<i64>,
 ) -> Reply {
-    Ok(success(
-        app.db.run(move |db| detail(db, user.id, id)).await?,
-    ))
+    let mut c = app.db.pool.acquire().await?;
+    Ok(success(detail(&mut c, user.id, id).await?))
 }
 pub(super) async fn create(
     State(app): State<App>,
@@ -153,18 +143,21 @@ pub(super) async fn create(
     let policy = input.apply(&app, user, None)?;
     let secret = token("sk-");
     let hint = format!("{}…{}", &secret[..8], &secret[secret.len() - 4..]);
-    app.db
-        .run(move |db| {
-            let policy = serde_json::to_string(&policy).map_err(|_| INTERNAL)?;
-            db.execute(
-                "INSERT INTO api_keys(user_id,digest,hint,policy) VALUES(?,?,?,?)",
-                params![user.id, hash(&secret), hint, policy],
-            )?;
-            let mut data = detail(db, user.id, db.last_insert_rowid())?;
-            data["key"] = json!(secret);
-            Ok(success(data))
-        })
-        .await
+    let policy = serde_json::to_string(&policy).map_err(|_| INTERNAL)?;
+    let mut tx = app.db.pool.begin().await?;
+    let id = query_scalar(
+        "INSERT INTO api_keys(user_id,digest,hint,policy) VALUES($1,$2,$3,$4) RETURNING id",
+    )
+    .bind(user.id)
+    .bind(hash(&secret).to_vec())
+    .bind(hint)
+    .bind(policy)
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut data = detail(&mut tx, user.id, id).await?;
+    tx.commit().await?;
+    data["key"] = json!(secret);
+    Ok(success(data))
 }
 pub(super) async fn update(
     State(app): State<App>,
@@ -172,45 +165,41 @@ pub(super) async fn update(
     Path(id): Path<i64>,
     Json(input): Json<Changes>,
 ) -> Reply {
-    app.db
-        .clone()
-        .run(move |db| {
-            let old: String = db.query_row(
-                "SELECT policy FROM api_keys WHERE id=? AND user_id=? AND deleted=0",
-                params![id, user.id],
-                |r| r.get(0),
-            )?;
-            let reset = input.reset_quota;
-            let policy = input.apply(
-                &app,
-                user,
-                Some(serde_json::from_str(&old).map_err(|_| INTERNAL)?),
-            )?;
-            let policy = serde_json::to_string(&policy).map_err(|_| INTERNAL)?;
-            db.execute(
-                "UPDATE api_keys SET policy=?,used=CASE WHEN ? THEN 0 ELSE used END WHERE
-            id=? AND user_id=?",
-                params![policy, reset, id, user.id],
-            )?;
-            Ok(success(detail(db, user.id, id)?))
-        })
-        .await
+    let mut tx = app.db.pool.begin().await?;
+    app.db.lock_user(&mut tx, user.id).await?;
+    let old: String =
+        query_scalar("SELECT policy FROM api_keys WHERE id=$1 AND user_id=$2 AND deleted=0")
+            .bind(id)
+            .bind(user.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let reset = input.reset_quota;
+    let policy = input.apply(
+        &app,
+        user,
+        Some(serde_json::from_str(&old).map_err(|_| INTERNAL)?),
+    )?;
+    let policy = serde_json::to_string(&policy).map_err(|_| INTERNAL)?;
+    query("UPDATE api_keys SET policy=$1,used=CASE WHEN $2 THEN 0 ELSE used END WHERE id=$3 AND user_id=$4 AND deleted=0")
+        .bind(policy).bind(reset).bind(id).bind(user.id).execute(&mut *tx).await?;
+    let data = detail(&mut tx, user.id, id).await?;
+    tx.commit().await?;
+    Ok(success(data))
 }
 pub(super) async fn remove(
     State(app): State<App>,
     Extension(user): Extension<User>,
     Path(id): Path<i64>,
 ) -> Reply {
-    app.db
-        .run(move |db| {
-            if db.execute(
-                "UPDATE api_keys SET deleted=1 WHERE id=? AND user_id=? AND deleted=0",
-                params![id, user.id],
-            )? == 0
-            {
-                return Err(MISSING);
-            }
-            Ok(success(Value::Null))
-        })
-        .await
+    if query("UPDATE api_keys SET deleted=1 WHERE id=$1 AND user_id=$2 AND deleted=0")
+        .bind(id)
+        .bind(user.id)
+        .execute(&app.db.pool)
+        .await?
+        .rows_affected()
+        == 0
+    {
+        return Err(MISSING);
+    }
+    Ok(success(Value::Null))
 }

@@ -21,12 +21,18 @@ pub const BUSY: Error = Error(
 );
 pub const INTERNAL: Error = Error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error");
 pub const UPSTREAM: Error = Error(StatusCode::BAD_GATEWAY, "Upstream request failed");
-impl From<rusqlite::Error> for Error {
-    fn from(err: rusqlite::Error) -> Self {
-        if matches!(err, rusqlite::Error::QueryReturnedNoRows) {
+impl From<sqlx::Error> for Error {
+    fn from(err: sqlx::Error) -> Self {
+        if matches!(err, sqlx::Error::RowNotFound) {
             return MISSING;
         }
-        eprintln!("storage failure: {:?}", err.sqlite_error_code());
+        match &err {
+            sqlx::Error::Database(e) => eprintln!("storage failure: {:?}", e.code()),
+            sqlx::Error::ColumnDecode { index, .. } => {
+                eprintln!("storage column decoding failed at {index}")
+            }
+            _ => eprintln!("storage failure: {:?}", std::mem::discriminant(&err)),
+        }
         INTERNAL
     }
 }

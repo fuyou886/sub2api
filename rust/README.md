@@ -1,8 +1,8 @@
 # Sub2API Rust
 
-这是 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api/tree/fd2cd2e02eb9d99059b4f32a175a044f060eb21f) 的独立 Rust 服务，沿用原仓库 [LGPL-3.0 许可证](../LICENSE)。当前覆盖单机网关、部分管理接口和中文控制台。运行时无需 Go、Node、PostgreSQL 或 Redis。原 Go 后端和 Vue 前端保留在仓库中，可继续按原方式部署。
+这是 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api/tree/fd2cd2e02eb9d99059b4f32a175a044f060eb21f) 的独立 Rust 服务，沿用原仓库 [LGPL-3.0 许可证](../LICENSE)。包含多平台网关、部分管理接口和中文控制台。支持 SQLite 单机和 PostgreSQL + Redis 多节点两种部署方式，运行时无需 Go 或 Node。原 Go 后端和 Vue 前端保留在仓库中，可继续按原方式部署。
 
-**迁移范围**　Rust 使用独立 SQLite 库。请先并行测试，保留原服务和数据库。原版的全部 Vue 接口、支付回调、第三方登录、厂商专有订阅客户端、完整的跨协议工具调用、WebSocket、批量图片作业和多节点调度仍需原服务。不能将旧 PostgreSQL 连接串写进本服务的 database 字段。
+**迁移范围**　Rust 使用独立 SQLite 库或 PostgreSQL 的独立 schema。请先并行测试，保留原服务和数据库。原版的全部 Vue 接口、支付回调、第三方登录、厂商专有订阅客户端、完整的跨协议工具调用、跨连接 WebSocket 续接和批量图片作业仍需原服务。不能将旧 PostgreSQL 连接串写进本服务的 database 字段。
 
 ## 本地启动
 
@@ -33,6 +33,21 @@ curl -fsS -H "Authorization: Bearer $KEY" http://127.0.0.1:8080/v1/usage
 unset KEY
 ```
 
+## 多节点部署
+
+在配置文件开头替换 SQLite 路径，启用以下设置。为 Rust 服务创建独立数据库和专用角色，首次启动需要建 schema 和表的权限。通过环境变量提供连接信息。所有节点必须使用相同的账号名称、并发限制、分组、价格、命名空间和后端数据库。
+
+```toml
+database = "postgres"
+database_pool_size = 12
+redis_namespace = "prod-v1"
+```
+
+- `SUB2API_DATABASE_URL` 接受 PostgreSQL 连接串。Rust 在 `sub2api_rust` 中建表，不复用 Go 的用户、密钥或余额。每个用户的并发、额度预留和扣款在事务内串行处理。节点每 10 秒更新心跳，超过 120 秒失联时，其他节点将其未结束的在线请求标记为 499，释放费用预留。网络分区超过该时限时可能少计费。
+- `SUB2API_REDIS_URL` 接受 `redis://` 或 `rediss://`。设置命名空间后，轮询位置、上游并发占用和冷却时间由 Redis 共享。正常断流时主动释放占用，异常退出则在请求超时加 30 秒后过期。Redis 不可用时停止调度。省略命名空间时调度只在进程内生效。不要将同一份 SQLite 文件挂载到多个节点。
+- `GET /health` 检查进程存活，`GET /ready` 检查已配置的数据库和 Redis，失败返回 503。反向代理应支持流式响应和 WebSocket Upgrade。此部署不包含数据库复制、Redis 主从切换或跨节点 OAuth 令牌刷新锁。请勿在多个节点上共享同一份会轮换的 refresh token。
+- 从旧 Rust SQLite 版本升级时，先停服并备份整个数据目录，保留原配置路径即可。不会把数据自动复制到 PostgreSQL。
+
 ## 上游与分组
 
 配置结构见 [config.example.toml](config.example.toml)。修改后重启。每个账号指定 `platform`、含版本路径的 `base_url`、凭据来源、分组 ID 列表和模型映射。左边是客户端模型别名，右边是发给上游的模型。只会转发已配置的映射。使用相同别名和分组可组成账号池，优先使用较小的 priority，同优先级轮询。连接建立失败或 429 时可选择其他可用账号。已发出请求后的超时、5xx 和已开始的流不会自动重发。
@@ -48,6 +63,12 @@ unset KEY
 OpenAI Chat 客户端也可通过 `/v1/chat/completions` 调用配置中的 Claude 和 Gemini 文本别名。支持多轮纯文本、开头的 system 和 developer 消息、输出上限、采样参数、停止序列、非流式 JSON 和流式 SSE。流式客户端可设置 `stream_options.include_usage`。此转换只处理单个候选结果，工具调用、图片输入等请使用对应的原生接口。
 
 其余入口使用上游原生请求格式。分组设置 `allow_media = true` 后才可转发图像与视频。下游可用 Bearer、`x-api-key` 或 `x-goog-api-key`。仅 Gemini 原生路径兼容查询参数 key，建议使用请求头，避免密钥出现在代理日志中。上游凭据由服务端独立注入。访问控制使用直连对端 IP，部署在反向代理后请在代理层执行真实客户端 IP 限制。
+
+### Responses WebSocket
+
+客户端可使用 `GET /v1/responses`、`/responses` 或 `/backend-api/codex/responses` 升级连接，在握手头传入网关密钥。仅支持配置为 openai 且上游也支持 Responses WebSocket 的账号。每轮发送一个 JSON 文本帧，例如 `{"type":"response.create","model":"fast","input":"你好"}`，等待本轮结束后再发送下一轮。
+
+每轮独立核验密钥、分组、额度和并发，按终态中的 usage 结算。可传同一连接上一轮返回的 `previous_response_id`，不接受其他连接的 ID。收到 `response.cancel` 后关闭该轮独占的上游连接并释放名额。未收到终态的请求可能有上游成本，网关不对本轮扣款。发出请求后不会自动换账号重放。不支持后台任务、存储的会话和提示模板。
 
 ### 使用原版账号导出文件
 
@@ -77,7 +98,7 @@ client_id = "your-client-id"
 - 余额、总额度、5 小时、1 天、7 天滑动额度和订阅日限额在请求发出前检查。固定成本会预留。令牌费用按上游实际返回的 usage 结算，并发请求和最后一次请求可能超出预算。上游缺少用量、流中断或单行 SSE 超过 1 MiB 时可能少计。请在上游另设硬限额。
 - 订阅按 UTC 自然日统计。有效订阅优先，已过期或超限不会自动扣余额。管理员自身免余额检查。余额兑换码在事务中一次性核销。
 - 视频任务绑定发起密钥和账号，保留 24 小时。生成成功后由状态查询结算一次，Grok 也可在成功获取内容时结算。失败、取消或超时释放预留。未轮询的任务没有后台对账。Grok 按请求时长（默认 8 秒）和配置价格计算，Seedance 使用成功响应的令牌统计。请勿在未验证真实用量前用于对外收费。
-- 单进程独占数据库。默认请求体上限 16 MiB，非流式响应上限 64 MiB，超时 300 秒。SQLite 保存用量、任务和凭据摘要，不保存请求正文。建议将数据目录权限设为 0700，定期备份。
+- SQLite 模式单进程独占数据库。默认请求体上限 16 MiB，非流式响应上限 64 MiB，超时 300 秒。数据库保存用量、任务和凭据摘要，不保存请求正文。建议将数据目录权限设为 0700，定期备份。
 
 ```toml
 [prices.video]
@@ -107,7 +128,9 @@ per_request = 0.0
 
 ## 构建与验证
 
-在仓库根目录运行 `make test-rust` 或 `make build-rust`。测试使用临时 SQLite 数据库和本地 HTTP 上游，不依赖生产凭据。参考 [HTTP 集成测试](tests/service.rs) 获取完整请求示例。
+在仓库根目录运行 `make test-rust` 或 `make build-rust`。测试使用临时 SQLite 数据库和本地 HTTP / WebSocket 上游，不依赖生产凭据。参考 [HTTP 集成测试](tests/service.rs) 获取完整请求示例。
+
+多节点测试需要空的临时 PostgreSQL 数据库，库名须以 `sub2api_test_` 开头，并使用测试 Redis。将连接串分别写入环境变量 `TEST_POSTGRES_URL` 和 `TEST_REDIS_URL`，再执行 `make test-rust-cluster`。该测试会写入数据，结束后可清理临时库。
 
 Docker 构建使用仓库根目录作为上下文。先准备 rust/config.toml，将监听改为 `0.0.0.0:8080`。以下命令只把端口映射到宿主机回环地址。对外开放时请在入口配置 HTTPS 和登录限流。
 

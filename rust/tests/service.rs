@@ -24,6 +24,7 @@ const SSE: &str =
 struct Fixture {
     _dir: tempfile::TempDir,
     base: String,
+    config: String,
     client: Client,
     calls: Arc<AtomicUsize>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -136,15 +137,24 @@ async fn upstream(uri: Uri, h: HeaderMap, body: Bytes) -> Response {
 }
 impl Fixture {
     async fn start() -> Self {
+        Self::configured(false).await
+    }
+    async fn configured(cluster: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
-        let provider = Router::new().fallback(move |u, h, b| {
+        let handler = move |u, h, b| {
             counter.fetch_add(1, Ordering::SeqCst);
             upstream(u, h, b)
-        });
+        };
+        let provider = Router::new()
+            .route(
+                "/v1/responses",
+                axum::routing::get(socket_provider).post(handler.clone()),
+            )
+            .fallback(handler);
         let remote = serve(listener, provider);
         let text = format!(
             r#"
@@ -215,20 +225,23 @@ per_request=1.0
 "#,
             dir.path().join("test.db").display()
         );
-        let cfg = Config::parse(&text).unwrap();
-        let gateway = application(cfg, |k| {
-            Some(if k == "SUB2API_ADMIN_TOKEN" {
-                ADMIN.to_string()
-            } else {
-                format!("provider-{k}")
-            })
-        })
-        .unwrap();
+        let text = if cluster {
+            format!(
+                "redis_namespace='test-{}'\n{}",
+                uuid::Uuid::new_v4(),
+                text.replace(dir.path().join("test.db").to_str().unwrap(), "postgres")
+                    .replace("priority=1", "priority=1\nconcurrency=1")
+            )
+        } else {
+            text
+        };
+        let gateway = test_router(&text).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let gateway = serve(listener, gateway);
         Self {
             _dir: dir,
+            config: text,
             base,
             client: Client::builder()
                 .no_proxy()
@@ -607,8 +620,11 @@ async fn oauth_refresh_is_shared_and_keys_survive_restart() {
             })
         })
     };
-    let app = build().unwrap();
-    assert!(build().is_err(), "concurrent use of one database must fail");
+    let app = build().await.unwrap();
+    assert!(
+        build().await.is_err(),
+        "concurrent use of one database must fail"
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = serve(listener, app);
@@ -636,7 +652,7 @@ async fn oauth_refresh_is_shared_and_keys_survive_restart() {
     server.abort();
     let _ = server.await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let app = build().unwrap();
+    let app = build().await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/usage", listener.local_addr().unwrap());
     let server = serve(listener, app);
@@ -732,4 +748,283 @@ async fn native_text_models_also_serve_chat_clients() {
     )
     .await;
     assert_eq!(f.count(), 4);
+}
+
+async fn test_router(text: &str) -> Router {
+    application(Config::parse(text).unwrap(), |k| match k {
+        "SUB2API_ADMIN_TOKEN" => Some(ADMIN.to_string()),
+        "SUB2API_DATABASE_URL" => std::env::var("TEST_POSTGRES_URL").ok(),
+        "SUB2API_REDIS_URL" => std::env::var("TEST_REDIS_URL").ok(),
+        _ => Some(format!("provider-{k}")),
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated empty PostgreSQL test database and Redis"]
+async fn two_nodes_share_policy_cooldowns_and_admission() {
+    let uri = url::Url::parse(&std::env::var("TEST_POSTGRES_URL").unwrap()).unwrap();
+    assert!(
+        uri.path().starts_with("/sub2api_test_"),
+        "use a fresh sub2api_test_* database"
+    );
+    let mut first = Fixture::configured(true).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = format!("http://{}", listener.local_addr().unwrap());
+    let app = test_router(&first.config).await;
+    first.tasks.push(serve(listener, app));
+    ok(first.get("/ready", ADMIN)).await;
+    let client = &first.client;
+    let key = first.key(json!({"concurrency":1})).await;
+    let other = first.key(json!({})).await;
+    let second_get =
+        |url: &str, credential: &str| client.get(format!("{second}{url}")).bearer_auth(credential);
+    let second_chat = |k: &str| {
+        client
+            .post(format!("{second}/v1/chat/completions"))
+            .bearer_auth(k)
+            .json(&json!({"model":"chat","messages":[]}))
+    };
+    let mut stream = first
+        .post(
+            "/responses",
+            &key,
+            json!({"model":"chat","stream":true,"slow":true}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(stream.chunk().await.unwrap().is_some());
+    // Simulate a worker dying during a request. Registering a third worker
+    // recovers its stale hold without touching the live stream above.
+    let pg = sqlx::PgPool::connect(uri.as_str()).await.unwrap();
+    sqlx::query("INSERT INTO sub2api_rust.nodes VALUES ('stopped',0)")
+        .execute(&pg)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sub2api_rust.requests (key_id,user_id,group_id,model,subscription,cost,worker)
+                 SELECT id,user_id,1,'chat',0,500,'stopped' FROM sub2api_rust.api_keys ORDER BY id LIMIT 1")
+        .execute(&pg).await.unwrap();
+    let recovery = test_router(&first.config).await;
+    let recovered: (i64, i64) =
+        sqlx::query_as("SELECT status,cost FROM sub2api_rust.requests WHERE worker='stopped'")
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+    assert_eq!(recovered, (499, 0));
+    drop(recovery);
+    pg.close().await;
+    let accounts = ok(second_get("/api/v1/admin/accounts", ADMIN)).await;
+    assert_eq!(accounts["data"]["items"][0]["status"], "cooldown");
+    assert_eq!(accounts["data"]["items"][1]["in_flight"], 1);
+    check(second_chat(&key), 429).await;
+    check(second_chat(&other), 503).await;
+    assert_eq!(first.count(), 2);
+    drop(stream);
+    for _ in 0..40 {
+        if ok(second_get("/api/v1/admin/accounts", ADMIN)).await["data"]["items"][1]["in_flight"]
+            == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    ok(second_chat(&other)).await;
+    assert_eq!(
+        ok(first.get("/v1/usage", &other)).await["usage"]["total"]["cost"],
+        0.04
+    );
+    let username = format!("{}@example.test", uuid::Uuid::new_v4());
+    let user = json!({"email":username,"password":"local-test-only","group_id":1});
+    let owner = ok(first.post("/api/v1/admin/users", ADMIN, user.clone())).await["data"]["id"]
+        .as_i64()
+        .unwrap();
+    let login = ok(first.post("/api/v1/auth/login", "", user)).await;
+    let session = login["data"]["access_token"].as_str().unwrap();
+    let code = ok(first.post(
+        "/api/v1/admin/redeem-codes/generate",
+        ADMIN,
+        json!({"count":1,"value":1,"type":"balance"}),
+    ))
+    .await;
+    let body = json!({"code":code["data"][0]["code"]});
+    let (a, b) = tokio::join!(
+        first.post("/api/v1/redeem", session, body.clone()).send(),
+        client
+            .post(format!("{second}/api/v1/redeem"))
+            .bearer_auth(session)
+            .json(&body)
+            .send()
+    );
+    let mut statuses = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+    statuses.sort();
+    assert_eq!(statuses, [200, 400]);
+    let adjust = json!({"balance":0.25,"operation":"add"});
+    let path = format!("/api/v1/admin/users/{owner}/balance");
+    let _ = tokio::join!(
+        ok(first.post(&path, ADMIN, adjust.clone())),
+        ok(client
+            .post(format!("{second}{path}"))
+            .bearer_auth(ADMIN)
+            .json(&adjust))
+    );
+    assert_eq!(
+        ok(second_get("/api/v1/auth/me", session)).await["data"]["balance"],
+        1.5
+    );
+    ok(first.post(
+        "/api/v1/admin/subscriptions/assign",
+        ADMIN,
+        json!({"user_id":owner,"group_id":1,"validity_days":1,"daily_limit":0.04}),
+    ))
+    .await;
+    let owned = ok(first.post("/api/v1/keys", session, json!({"name":"second"}))).await;
+    let k = owned["data"]["key"].as_str().unwrap();
+    ok(second_chat(k)).await;
+    check(first.chat(k), 429).await;
+    assert_eq!(
+        ok(second_get("/api/v1/subscriptions/active", session)).await["data"][0]["daily_usage"],
+        0.04
+    );
+    ok(first.post("/videos", &other, json!({"model":"video","duration":5}))).await;
+    let _ = tokio::join!(
+        ok(first.get("/videos/job-1", &other)),
+        ok(second_get("/videos/job-1", &other))
+    );
+    assert_eq!(
+        ok(second_get("/v1/usage", &other)).await["usage"]["total"]["cost"],
+        1.04
+    );
+    ok(client
+        .put(format!("{second}/api/v1/admin/users/{owner}"))
+        .bearer_auth(ADMIN)
+        .json(&json!({"status":"disabled"})))
+    .await;
+    check(first.get("/api/v1/auth/me", session), 401).await;
+    check(first.chat(k), 401).await;
+}
+
+async fn socket_provider(h: HeaderMap, ws: axum::extract::WebSocketUpgrade) -> Response {
+    use axum::extract::ws::Message;
+    assert_eq!(h["authorization"], "Bearer provider-OPENAI");
+    assert_eq!(h["openai-beta"], "responses_websockets=2026-02-06");
+    assert!(!h.contains_key("cookie"));
+    ws.on_upgrade(|mut socket|async move{
+        let mut round=0;
+        while let Some(Ok(Message::Text(request)))=socket.recv().await{
+            let v:Value=serde_json::from_str(&request).unwrap();
+            assert_eq!(v["model"],"internal");
+            round+=1;
+            let id=format!("resp_{round}");
+            if v["input"]=="fail" {
+                socket.send(Message::Text(json!({"type":"error","message":"private provider detail"}).to_string().into())).await.unwrap();
+                continue;
+            }
+            socket.send(Message::Text(json!({"type":"response.created","response":{"id":id}}).to_string().into())).await.unwrap();
+            if v["input"]=="wait"{continue;}
+            socket.send(Message::Text(json!({"type":"response.output_text.delta","delta":"hello"}).to_string().into())).await.unwrap();
+            socket.send(Message::Text(json!({"type":"response.completed","response":{"id":id,"usage":{"input_tokens":5,"output_tokens":3}}}).to_string().into())).await.unwrap();
+        }
+    })
+}
+type ClientSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+async fn dial(
+    f: &Fixture,
+    path: &str,
+    key: &str,
+) -> Result<ClientSocket, tokio_tungstenite::tungstenite::Error> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = format!("{}{path}", f.base.replacen("http", "ws", 1))
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("Authorization", format!("Bearer {key}").parse().unwrap());
+    req.headers_mut()
+        .insert("Cookie", "private".parse().unwrap());
+    tokio_tungstenite::connect_async(req).await.map(|(s, _)| s)
+}
+async fn ws_send(s: &mut ClientSocket, v: Value) {
+    use futures_util::SinkExt;
+    s.send(tokio_tungstenite::tungstenite::Message::Text(
+        v.to_string().into(),
+    ))
+    .await
+    .unwrap();
+}
+async fn ws_next(s: &mut ClientSocket) -> Value {
+    use futures_util::StreamExt;
+    let reply = tokio::time::timeout(Duration::from_secs(3), s.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(reply.to_text().unwrap()).unwrap()
+}
+#[tokio::test]
+async fn responses_websocket_reuses_upstream_and_checks_each_turn() {
+    let f = Fixture::start().await;
+    let key = f.key(json!({"group_id":2,"quota":0.04})).await;
+    assert!(
+        matches!(dial(&f,"/v1/responses","invalid").await, Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status()==401)
+    );
+    let mut s = dial(&f, "/backend-api/codex/responses", &key)
+        .await
+        .unwrap();
+    let create = json!({"type":"response.create","model":"chat","input":"start"});
+    let follow = json!({"type":"response.create","model":"chat","previous_response_id":"resp_1","input":"next"});
+    ws_send(&mut s, follow.clone()).await;
+    assert_eq!(ws_next(&mut s).await["status"], 400);
+    for (req, id) in [(create.clone(), "resp_1"), (follow, "resp_2")] {
+        ws_send(&mut s, req).await;
+        assert_eq!(ws_next(&mut s).await["response"]["id"], id);
+        assert_eq!(ws_next(&mut s).await["delta"], "hello");
+        assert_eq!(ws_next(&mut s).await["type"], "response.completed");
+    }
+    ws_send(&mut s, create.clone()).await;
+    assert_eq!(ws_next(&mut s).await["status"], 429);
+    assert_eq!(ok(f.get("/v1/usage", &key)).await["quota"]["used"], 0.04);
+    ok(f.client
+        .delete(format!("{}/api/v1/keys/1", f.base))
+        .bearer_auth(ADMIN))
+    .await;
+    ws_send(&mut s, create).await;
+    assert_eq!(ws_next(&mut s).await["status"], 401);
+}
+#[tokio::test]
+async fn websocket_cancel_failure_and_disconnect_release_capacity() {
+    let f = Fixture::start().await;
+    let key = f
+        .key(json!({"group_id":2,"concurrency":1,"quota":1.0}))
+        .await;
+    let mut s = dial(&f, "/responses", &key).await.unwrap();
+    let wait = json!({"type":"response.create","model":"chat","input":"wait"});
+    ws_send(&mut s, wait.clone()).await;
+    assert_eq!(ws_next(&mut s).await["type"], "response.created");
+    check(f.chat(&key), 429).await;
+    ws_send(&mut s, wait.clone()).await;
+    assert_eq!(ws_next(&mut s).await["status"], 409);
+    ws_send(&mut s, json!({"type":"response.cancel"})).await;
+    assert_eq!(ws_next(&mut s).await["type"], "response.cancelled");
+    ws_send(
+        &mut s,
+        json!({"type":"response.create","model":"chat","input":"fail"}),
+    )
+    .await;
+    let error = ws_next(&mut s).await;
+    assert_eq!(error["status"], 502);
+    assert!(!error.to_string().contains("private"));
+    ws_send(&mut s, wait).await;
+    assert_eq!(ws_next(&mut s).await["type"], "response.created");
+    drop(s);
+    for _ in 0..40 {
+        let accounts = ok(f.get("/api/v1/admin/accounts", ADMIN)).await;
+        if accounts["data"]["items"][1]["in_flight"] == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(ok(f.get("/v1/usage", &key)).await["quota"]["used"], 0.);
+    ok(f.chat(&key)).await;
 }

@@ -1,5 +1,9 @@
 listen = "127.0.0.1:8080"
+# For multiple nodes replace the SQLite path with "postgres" and set
+# SUB2API_DATABASE_URL. Enable redis_namespace and set SUB2API_REDIS_URL.
 database = "data/sub2api.db"
+# database_pool_size = 12
+# redis_namespace = "prod-v1"
 max_body_bytes = 16777216
 timeout_seconds = 300
 

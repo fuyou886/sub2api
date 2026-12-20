@@ -4,7 +4,7 @@
 
 # Sub2API
 
-**[Rust 版ゲートウェイと管理画面](rust/README.md)** · このフォークの単一ノード版です。以下は従来の Go と Vue の手順です。
+**[Rust 版ゲートウェイと管理画面](rust/README.md)** · SQLite の単一ノード構成と PostgreSQL + Redis の複数ノード構成に対応しています。以下は従来の Go と Vue の手順です。
 
 [![Go](https://img.shields.io/badge/Go-1.27.0-00ADD8.svg)](https://golang.org/)
 [![Vue](https://img.shields.io/badge/Vue-3.4+-4FC08D.svg)](https://vuejs.org/)

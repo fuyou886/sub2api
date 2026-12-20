@@ -1,4 +1,5 @@
 //! Text Chat Completions over native Anthropic Messages or Gemini generateContent.
+use crate::cluster::Permit;
 use crate::{
     config::Platform,
     db::{Ticket, now},
@@ -10,7 +11,6 @@ use axum::body::Body;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 pub struct Chat {
@@ -245,7 +245,7 @@ impl Chat {
     pub fn stream_body(
         self,
         response: reqwest::Response,
-        permit: OwnedSemaphorePermit,
+        permit: Permit,
         mut ticket: Ticket,
     ) -> Body {
         let chunks = async_stream::stream! {

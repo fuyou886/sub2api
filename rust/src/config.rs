@@ -11,6 +11,9 @@ use url::Url;
 pub struct Config {
     pub listen: SocketAddr,
     pub database: String,
+    pub redis_namespace: Option<String>,
+    #[serde(default = "pool_size")]
+    pub database_pool_size: u32,
     #[serde(default = "body_limit")]
     pub max_body_bytes: usize,
     #[serde(default = "timeout")]
@@ -28,6 +31,9 @@ fn timeout() -> u64 {
 }
 fn one() -> f64 {
     1.0
+}
+fn pool_size() -> u32 {
+    12
 }
 fn slots() -> usize {
     8
@@ -106,6 +112,17 @@ impl Config {
                 && (1..=536870912).contains(&cfg.max_body_bytes),
             "invalid timeout or body limit"
         );
+        ensure!(
+            (1..=128).contains(&cfg.database_pool_size),
+            "database_pool_size must be between 1 and 128"
+        );
+        ensure!(
+            !cfg.database.contains("://"),
+            "use database = 'postgres' with SUB2API_DATABASE_URL, or a local SQLite path"
+        );
+        if let Some(namespace) = &cfg.redis_namespace {
+            ensure!(segment(namespace), "invalid Redis namespace");
+        }
         let mut ids = HashSet::new();
         for g in &cfg.groups {
             ensure!(

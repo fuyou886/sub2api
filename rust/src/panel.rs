@@ -13,10 +13,10 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
-use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering;
+use sqlx::{AnyConnection, Row, any::AnyRow, query, query_as, query_scalar};
+
 use subtle::ConstantTimeEq;
 
 mod credits;
@@ -94,24 +94,16 @@ async fn authenticate(State(app): State<App>, mut req: Request, next: Next) -> R
             digest,
         }
     } else {
-        app.db
-            .run(move |db| {
-                db.query_row(
-                    "SELECT u.id,u.group_id FROM sessions s JOIN users u ON u.id=s.user_id
-                WHERE s.digest=? AND s.expires>unixepoch() AND u.active=1",
-                    [digest],
-                    |r| {
-                        Ok(User {
-                            id: r.get(0)?,
-                            group: r.get(1)?,
-                            digest,
-                        })
-                    },
-                )
-                .optional()?
-                .ok_or(AUTH)
-            })
-            .await?
+        let (id, group) = query_as(
+            "SELECT u.id,u.group_id FROM sessions s JOIN users u ON u.id=s.user_id
+            WHERE s.digest=$1 AND s.expires>$2 AND u.active=1",
+        )
+        .bind(digest.to_vec())
+        .bind(now())
+        .fetch_optional(&app.db.pool)
+        .await?
+        .ok_or(AUTH)?;
+        User { id, group, digest }
     };
     req.extensions_mut().insert(user);
     Ok(next.run(req).await)
@@ -152,18 +144,21 @@ impl Page {
         )
     }
 }
-fn user_row(r: &Row<'_>) -> rusqlite::Result<Value> {
-    let id = r.get::<_, i64>(0)?;
-    Ok(
-        json!({"id":id,"email":r.get::<_,String>(1)?,"role":if id==1{"admin"}else{"user"},"status":if r.get::<_,bool>(2)?{"active"}else{"disabled"},"balance":dollars(r.get(3)?),"concurrency":r.get::<_,i64>(4)?,"group_id":r.get::<_,Option<i64>>(5)?}),
-    )
+fn user_row(r: &AnyRow) -> Result<Value> {
+    let id = r.try_get::<i64, _>(0)?;
+    Ok(json!({
+        "id":id,"email":r.try_get::<String,_>(1)?,"role":if id==1{"admin"}else{"user"},
+        "status":if r.try_get::<i64,_>(2)?==1{"active"}else{"disabled"},
+        "balance":dollars(r.try_get(3)?),"concurrency":r.try_get::<i64,_>(4)?,"group_id":r.try_get::<Option<i64>,_>(5)?
+    }))
 }
-fn user_data(c: &Connection, id: i64) -> Result<Value> {
-    Ok(c.query_row(
-        "SELECT id,email,active,balance,concurrency,group_id FROM users WHERE id=?",
-        [id],
-        user_row,
-    )?)
+async fn user_data(c: &mut AnyConnection, id: i64) -> Result<Value> {
+    user_row(
+        &query("SELECT id,email,active,balance,concurrency,group_id FROM users WHERE id=$1")
+            .bind(id)
+            .fetch_one(c)
+            .await?,
+    )
 }
 
 #[derive(Deserialize)]
@@ -176,18 +171,13 @@ async fn login(State(app): State<App>, Json(input): Json<Login>) -> Reply {
         return Err(AUTH);
     }
     let permit = app.hashing.clone().try_acquire_owned().map_err(|_| BUSY)?;
-    let (id, encoded): (i64, String) = app
-        .db
-        .run(move |db| {
-            db.query_row(
-                "SELECT id,password FROM users WHERE email=? AND active=1 AND password IS NOT NULL",
-                [input.email.trim()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .ok_or(AUTH)
-        })
-        .await?;
+    let (id, encoded): (i64, String) = query_as(
+        "SELECT id,password FROM users WHERE lower(email)=$1 AND active=1 AND password IS NOT NULL",
+    )
+    .bind(input.email.trim().to_lowercase())
+    .fetch_optional(&app.db.pool)
+    .await?
+    .ok_or(AUTH)?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let parsed = PasswordHash::new(&encoded).map_err(|_| INTERNAL)?;
@@ -197,43 +187,49 @@ async fn login(State(app): State<App>, Json(input): Json<Login>) -> Reply {
     })
     .await
     .map_err(|_| INTERNAL)??;
-    let data=app.db.run(move |db| {
-        let secret=token("session-");
-        db.execute("DELETE FROM sessions WHERE expires<=unixepoch()",[])?;
-        db.execute("INSERT INTO sessions(digest,user_id,expires) VALUES(?,?,unixepoch()+86400)",params![hash(&secret),id])?;
-        Ok(json!({"access_token":secret,"token_type":"Bearer","expires_in":86400,"user":user_data(db,id)?}))
-    }).await?;
-    Ok(success(data))
+    let secret = token("session-");
+    let mut tx = app.db.pool.begin().await?;
+    app.db.lock_user(&mut tx, id).await?;
+    let user = user_data(&mut tx, id).await?;
+    if user["status"] != "active" {
+        return Err(AUTH);
+    }
+    query("DELETE FROM sessions WHERE expires<=$1")
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+    query("INSERT INTO sessions(digest,user_id,expires) VALUES($1,$2,$3)")
+        .bind(hash(&secret).to_vec())
+        .bind(id)
+        .bind(now() + 86400)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(success(
+        json!({"access_token":secret,"token_type":"Bearer","expires_in":86400,"user":user}),
+    ))
 }
 async fn profile(State(app): State<App>, Extension(user): Extension<User>) -> Reply {
-    Ok(success(app.db.run(move |c| user_data(c, user.id)).await?))
+    show_user(State(app), Path(user.id)).await
 }
 async fn logout(State(app): State<App>, Extension(user): Extension<User>) -> Reply {
-    app.db
-        .run(move |c| {
-            c.execute("DELETE FROM sessions WHERE digest=?", [user.digest])?;
-            Ok(())
-        })
+    query("DELETE FROM sessions WHERE digest=$1")
+        .bind(user.digest.to_vec())
+        .execute(&app.db.pool)
         .await?;
     Ok(success(Value::Null))
 }
 async fn users(State(app): State<App>, Query(page): Query<Page>) -> Reply {
-    app.db
-        .run(move |db| {
-            let n = db.query_row("SELECT count(*) FROM users", [], |r| r.get(0))?;
-            let mut stmt = db.prepare(
-                "SELECT id,email,active,balance,concurrency,group_id FROM users ORDER BY id
-            DESC LIMIT ? OFFSET ?",
-            )?;
-            let items = stmt
-                .query_map(params![page.size(), page.offset()], user_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(page.reply(items, n))
-        })
-        .await
+    let n = query_scalar("SELECT count(*) FROM users")
+        .fetch_one(&app.db.pool)
+        .await?;
+    let rows=query("SELECT id,email,active,balance,concurrency,group_id FROM users ORDER BY id DESC LIMIT $1 OFFSET $2")
+        .bind(page.size()).bind(page.offset()).fetch_all(&app.db.pool).await?;
+    Ok(page.reply(rows.iter().map(user_row).collect::<Result<_>>()?, n))
 }
 async fn show_user(State(app): State<App>, Path(id): Path<i64>) -> Reply {
-    Ok(success(app.db.run(move |c| user_data(c, id)).await?))
+    let mut conn = app.db.pool.acquire().await?;
+    Ok(success(user_data(&mut conn, id).await?))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -273,21 +269,22 @@ async fn create_user(State(app): State<App>, Json(input): Json<NewUser>) -> Repl
     })
     .await
     .map_err(|_| INTERNAL)??;
-    Ok(success(
-        app.db
-            .run(move |db| {
-                let n = db.execute(
-                    "INSERT OR IGNORE INTO users(email,password,balance,concurrency,group_id)
-            VALUES(?,?,?,?,?)",
-                    params![email, encoded, micros(balance), slots, input.group_id],
-                )?;
-                if n == 0 {
-                    return Err(Error(StatusCode::CONFLICT, "Email already exists"));
-                }
-                user_data(db, db.last_insert_rowid())
-            })
-            .await?,
-    ))
+    let mut tx = app.db.pool.begin().await?;
+    let id = query_scalar(
+        "INSERT INTO users(email,password,balance,concurrency,group_id)
+        VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id",
+    )
+    .bind(email)
+    .bind(encoded)
+    .bind(micros(balance))
+    .bind(slots)
+    .bind(input.group_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error(StatusCode::CONFLICT, "Email already exists"))?;
+    let data = user_data(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(success(data))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -315,16 +312,26 @@ async fn update_user(
         None => None,
         _ => return Err(bad("Invalid status")),
     };
-    Ok(success(app.db.run(move |db| {
-        let tx=db.transaction()?;
-        tx.execute("UPDATE users SET
-            active=COALESCE(?,active),concurrency=COALESCE(?,concurrency),group_id=COALESCE(?,group_id)
-            WHERE id=?",params![active,input.concurrency,input.group_id,id])?;
-        if active==Some(false){tx.execute("DELETE FROM sessions WHERE user_id=?",[id])?;}
-        let data=user_data(&tx,id)?;
-        tx.commit()?;
-        Ok(data)
-    }).await?))
+    let mut tx = app.db.pool.begin().await?;
+    query(
+        "UPDATE users SET active=COALESCE($1,active),concurrency=COALESCE($2,concurrency),
+        group_id=COALESCE($3,group_id) WHERE id=$4",
+    )
+    .bind(active.map(i64::from))
+    .bind(input.concurrency)
+    .bind(input.group_id)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    if active == Some(false) {
+        query("DELETE FROM sessions WHERE user_id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let data = user_data(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(success(data))
 }
 async fn groups(State(app): State<App>, Extension(user): Extension<User>) -> Json<Value> {
     success(json!(
@@ -344,38 +351,67 @@ async fn rates(State(app): State<App>, Extension(user): Extension<User>) -> Json
     }
     success(map)
 }
-async fn accounts(State(app): State<App>, Query(page): Query<Page>) -> Json<Value> {
-    let rows=app.config.accounts.iter().zip(&app.pool).enumerate().skip(page.offset() as usize).take(page.size() as usize).map(|(i,(a,p))| {
-        let until=p.retry_at.load(Ordering::Relaxed);
-        json!({"id":i+1,"name":a.name,"platform":a.platform,"group_ids":a.groups,"models":a.models.keys().collect::<Vec<_>>(),"concurrency":a.concurrency,"in_flight":a.concurrency-p.slots.available_permits(),"status":if p.expires.is_some_and(|t|t<=now()){"expired"}else if until>now(){"cooldown"}else{"active"},"retry_at":until})
-    }).collect();
-    page.reply(rows, app.config.accounts.len() as i64)
+async fn accounts(State(app): State<App>, Query(page): Query<Page>) -> Reply {
+    let mut rows = Vec::new();
+    for (i, a) in app
+        .config
+        .accounts
+        .iter()
+        .enumerate()
+        .skip(page.offset() as usize)
+        .take(page.size() as usize)
+    {
+        let (active, until) = app.account_status(i).await?;
+        let status = if app.pool[i].expires.is_some_and(|t| t <= now()) {
+            "expired"
+        } else if until > now() {
+            "cooldown"
+        } else {
+            "active"
+        };
+        rows.push(
+            json!({"id":i+1,"name":a.name,"platform":a.platform,"group_ids":a.groups,
+            "models":a.models.keys().collect::<Vec<_>>(),"concurrency":a.concurrency,
+            "in_flight":active,"status":status,"retry_at":until}),
+        );
+    }
+    Ok(page.reply(rows, app.config.accounts.len() as i64))
 }
 async fn history(
     State(app): State<App>,
     Extension(user): Extension<User>,
     Query(page): Query<Page>,
 ) -> Reply {
-    app.db.run(move |db| {
-        let n=db.query_row("SELECT count(*) FROM requests WHERE user_id=?",[user.id],|r|r.get(0))?;
-        let mut stmt=db.prepare("SELECT
-            id,key_id,model,started,duration_ms,status,input,output,cache_read,cache_write,cost
-            FROM requests WHERE user_id=? ORDER BY id DESC LIMIT ? OFFSET ?")?;
-        let rows=stmt.query_map(params![user.id,page.size(),page.offset()],|r| {
-            let get=|i|r.get::<_,i64>(i);
-            Ok(json!({"id":get(0)?,"api_key_id":get(1)?,"model":r.get::<_,String>(2)?,"created_at":iso(get(3)?),"duration_ms":r.get::<_,Option<i64>>(4)?,"status":get(5)?,"input_tokens":get(6)?,"output_tokens":get(7)?,"cache_read_tokens":get(8)?,"cache_creation_tokens":get(9)?,"actual_cost":dollars(get(10)?)}))
-        })?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(page.reply(rows,n))
-    }).await
+    let n = query_scalar("SELECT count(*) FROM requests WHERE user_id=$1")
+        .bind(user.id)
+        .fetch_one(&app.db.pool)
+        .await?;
+    let rows = query(
+        "SELECT id,key_id,model,started,duration_ms,status,input,output,cache_read,cache_write,cost
+        FROM requests WHERE user_id=$1 ORDER BY id DESC LIMIT $2 OFFSET $3",
+    )
+    .bind(user.id)
+    .bind(page.size())
+    .bind(page.offset())
+    .fetch_all(&app.db.pool)
+    .await?;
+    let items=rows.into_iter().map(|r|{
+        let get=|i:usize|r.try_get::<i64,_>(i);
+        Ok(json!({
+            "id":get(0)?,"api_key_id":get(1)?,"model":r.try_get::<String,_>(2)?,"created_at":iso(get(3)?),
+            "duration_ms":r.try_get::<Option<i64>,_>(4)?,"status":get(5)?,"input_tokens":get(6)?,
+            "output_tokens":get(7)?,"cache_read_tokens":get(8)?,"cache_creation_tokens":get(9)?,"actual_cost":dollars(get(10)?)
+        }))
+    }).collect::<Result<Vec<_>>>()?;
+    Ok(page.reply(items, n))
 }
 async fn stats(State(app): State<App>, Extension(user): Extension<User>) -> Reply {
-    app.db.run(move |db| {
-        let data=db.query_row("SELECT
-            count(*),total(input+output+cache_read+cache_write),total(cost),count(*)
-            FILTER(WHERE started>=unixepoch('now','start of day')) FROM requests WHERE
-            user_id=? AND (status BETWEEN 200 AND 299 OR (status IN (499,502) AND cost>0))",[user.id],|r| {
-            Ok(json!({"total_requests":r.get::<_,i64>(0)?,"total_tokens":r.get::<_,f64>(1)? as i64,"total_actual_cost":dollars(r.get::<_,f64>(2)? as i64),"today_requests":r.get::<_,i64>(3)?}))
-        })?;
-        Ok(success(data))
-    }).await
+    let (requests,tokens,cost,today):(i64,i64,i64,i64)=query_as(
+        "SELECT count(*),CAST(COALESCE(sum(input+output+cache_read+cache_write),0) AS BIGINT),
+            CAST(COALESCE(sum(cost),0) AS BIGINT),count(*) FILTER(WHERE started>=$2)
+         FROM requests WHERE user_id=$1 AND (status BETWEEN 200 AND 299 OR (status IN (499,502) AND cost>0))")
+        .bind(user.id).bind(now()/86400*86400).fetch_one(&app.db.pool).await?;
+    Ok(success(
+        json!({"total_requests":requests,"total_tokens":tokens,"total_actual_cost":dollars(cost),"today_requests":today}),
+    ))
 }

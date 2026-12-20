@@ -15,10 +15,10 @@ use axum::{
 };
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
-use rusqlite::params;
+
+use crate::cluster::Permit;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, net::SocketAddr, sync::atomic::Ordering};
-use tokio::sync::OwnedSemaphorePermit;
+use std::{collections::BTreeMap, net::SocketAddr};
 
 pub async fn handle(
     State(app): State<App>,
@@ -145,21 +145,15 @@ async fn relay(app: App, addr: SocketAddr, req: Request) -> Result<Response> {
     let (model, bound) = if let Some(id) = route.task {
         let remote = id.to_owned();
         let kind = route.task_kind().ok_or(MISSING)?;
-        app.db
-            .run(move |db| {
-                Ok(db.query_row(
-                    "SELECT model,account FROM tasks WHERE key_id=? AND kind=? AND remote_id=?
-            AND created>=unixepoch()-86400",
-                    params![owner, kind, remote],
-                    |r| Ok((r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?))),
-                )?)
-            })
-            .await?
+        let (model,account):(String,String)=sqlx::query_as(
+            "SELECT model,account FROM tasks WHERE key_id=$1 AND kind=$2 AND remote_id=$3 AND created>=$4")
+            .bind(owner).bind(kind).bind(remote).bind(now()-86400).fetch_one(&app.db.pool).await?;
+        (model, Some(account))
     } else {
         (payload.model(&route)?, None)
     };
     let n = app.pool.len();
-    let start = app.next.fetch_add(1, Ordering::Relaxed) as usize % n;
+    let start = app.next_account().await?;
     let mut candidates: Vec<_> = (0..n)
         .map(|i| (i + start) % n)
         .filter(|i| {
@@ -204,12 +198,7 @@ async fn relay(app: App, addr: SocketAddr, req: Request) -> Result<Response> {
     let mut error = Error(StatusCode::SERVICE_UNAVAILABLE, "No account available");
     for i in candidates {
         let runtime = &app.pool[i];
-        if runtime.expires.is_some_and(|t| t <= now())
-            || runtime.retry_at.load(Ordering::Relaxed) > now()
-        {
-            continue;
-        }
-        let Ok(permit) = runtime.slots.clone().try_acquire_owned() else {
+        let Some(permit) = app.acquire(i).await? else {
             continue;
         };
         let a = &app.config.accounts[i];
@@ -244,7 +233,7 @@ async fn relay(app: App, addr: SocketAddr, req: Request) -> Result<Response> {
         let credential = match runtime.credentials.get(a, &app.client).await {
             Ok(v) => v,
             Err(e) => {
-                runtime.retry_at.store(now() + 10, Ordering::Relaxed);
+                app.cooldown(i, 10).await?;
                 error = e;
                 continue;
             }
@@ -279,7 +268,7 @@ async fn relay(app: App, addr: SocketAddr, req: Request) -> Result<Response> {
                 } else {
                     UPSTREAM
                 };
-                runtime.retry_at.store(now() + 5, Ordering::Relaxed);
+                app.cooldown(i, 5).await?;
                 // A timeout after sending a POST can mean that the operation already ran.
                 if e.is_connect() {
                     continue;
@@ -295,7 +284,7 @@ async fn relay(app: App, addr: SocketAddr, req: Request) -> Result<Response> {
                 .and_then(|v| v.to_str().ok()?.parse::<i64>().ok())
                 .unwrap_or(30)
                 .clamp(1, 300);
-            runtime.retry_at.store(now() + delay, Ordering::Relaxed);
+            app.cooldown(i, delay).await?;
             error = Error(status, "Upstream rate limit");
             continue;
         }
@@ -303,7 +292,7 @@ async fn relay(app: App, addr: SocketAddr, req: Request) -> Result<Response> {
             runtime.credentials.invalidate(&credential).await;
         }
         if status.is_server_error() {
-            runtime.retry_at.store(now() + 5, Ordering::Relaxed);
+            app.cooldown(i, 5).await?;
         }
         if !status.is_success() {
             let code = if status.is_redirection()
@@ -466,12 +455,7 @@ async fn collect(mut response: reqwest::Response) -> Result<Bytes> {
     }
     Ok(data.freeze())
 }
-fn stream_body(
-    upstream: reqwest::Response,
-    permit: OwnedSemaphorePermit,
-    mut ticket: Ticket,
-    sse: bool,
-) -> Body {
+fn stream_body(upstream: reqwest::Response, permit: Permit, mut ticket: Ticket, sse: bool) -> Body {
     let status = upstream.status().as_u16();
     let chunks = async_stream::stream! {
         let _slot=permit;

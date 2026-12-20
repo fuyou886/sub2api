@@ -1,4 +1,5 @@
 mod chat;
+mod cluster;
 mod config;
 mod db;
 mod error;
@@ -7,6 +8,7 @@ mod gateway;
 mod oauth;
 mod panel;
 mod protocol;
+mod realtime;
 mod usage;
 
 use anyhow::{Context, Result, ensure};
@@ -32,6 +34,7 @@ pub(crate) type App = Arc<Service>;
 struct Service {
     config: Config,
     db: Db,
+    cluster: Option<cluster::Cluster>,
     admin: [u8; 32],
     client: reqwest::Client,
     pool: Vec<Runtime>,
@@ -45,7 +48,10 @@ struct Runtime {
     expires: Option<i64>,
 }
 
-pub fn application(config: Config, secret: impl Fn(&str) -> Option<String>) -> Result<Router> {
+pub async fn application(
+    config: Config,
+    secret: impl Fn(&str) -> Option<String>,
+) -> Result<Router> {
     let admin = secret("SUB2API_ADMIN_TOKEN").context("missing SUB2API_ADMIN_TOKEN")?;
     ensure!(
         admin.len() >= 32 && admin.len() <= 512 && admin.bytes().all(|b| b.is_ascii_graphic()),
@@ -89,8 +95,10 @@ pub fn application(config: Config, secret: impl Fn(&str) -> Option<String>) -> R
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(60))
         .build()?;
-    let db = Db::open(&config.database)?;
+    let db = Db::open(&config, &secret).await?;
+    let cluster = cluster::Cluster::connect(&config, &secret).await?;
     let state = Arc::new(Service {
+        cluster,
         config,
         db,
         admin: hash(&admin),
@@ -138,6 +146,7 @@ pub fn application(config: Config, secret: impl Fn(&str) -> Option<String>) -> R
                 )
             }),
         )
+        .route("/ready", get(ready))
         .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
         .route(
             "/setup/status",
@@ -150,6 +159,15 @@ pub fn application(config: Config, secret: impl Fn(&str) -> Option<String>) -> R
             post(|| async { StatusCode::OK }),
         )
         .nest("/api/v1", panel::routes(state.clone()))
+        .route(
+            "/v1/responses",
+            get(realtime::upgrade).post(gateway::handle),
+        )
+        .route("/responses", get(realtime::upgrade).post(gateway::handle))
+        .route(
+            "/backend-api/codex/responses",
+            get(realtime::upgrade).post(gateway::handle),
+        )
         .fallback(gateway::handle)
         .layer(middleware::map_response(
             |mut response: axum::response::Response| async move {
@@ -164,4 +182,22 @@ pub fn application(config: Config, secret: impl Fn(&str) -> Option<String>) -> R
             },
         ))
         .with_state(state))
+}
+
+async fn ready(
+    axum::extract::State(app): axum::extract::State<App>,
+) -> error::Result<Json<serde_json::Value>> {
+    let check = async {
+        sqlx::query("SELECT 1")
+            .execute(&app.db.pool)
+            .await
+            .map_err(|_| cluster::UNAVAILABLE)?;
+        if let Some(c) = &app.cluster {
+            c.ping().await?
+        }
+        Ok(Json(json!({"status":"ok"})))
+    };
+    tokio::time::timeout(Duration::from_secs(3), check)
+        .await
+        .map_err(|_| cluster::UNAVAILABLE)?
 }

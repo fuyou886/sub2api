@@ -11,7 +11,7 @@ async fn main() -> Result<()> {
     if let Some(dir) = database.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
     }
-    let app = sub2api::application(config, |name| env::var(name).ok())?;
+    let app = sub2api::application(config, |name| env::var(name).ok()).await?;
     let listener = TcpListener::bind(addr).await?;
     eprintln!("Sub2API Rust listening on {}", listener.local_addr()?);
     axum::serve(
