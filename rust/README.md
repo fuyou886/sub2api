@@ -2,7 +2,7 @@
 
 这是 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api/tree/fd2cd2e02eb9d99059b4f32a175a044f060eb21f) 的独立 Rust 服务，沿用原仓库 [LGPL-3.0 许可证](../LICENSE)。包含多平台网关、部分管理接口和中文控制台。支持 SQLite 单机和 PostgreSQL + Redis 多节点两种部署方式，运行时无需 Go 或 Node。原 Go 后端和 Vue 前端保留在仓库中，可继续按原方式部署。
 
-**迁移范围**　Rust 使用独立 SQLite 库或 PostgreSQL 的独立 schema。请先并行测试，保留原服务和数据库。原版的全部 Vue 接口、支付回调、第三方登录、厂商专有订阅客户端、完整的跨协议工具调用、跨连接 WebSocket 续接和批量图片作业仍需原服务。不能将旧 PostgreSQL 连接串写进本服务的 database 字段。
+**迁移范围**　Rust 使用独立 SQLite 库或 PostgreSQL 的独立 schema。请先并行测试，保留原服务和数据库。原版的全部 Vue 接口、完整支付与退款流程、第三方登录、厂商专有订阅客户端、完整的跨协议工具调用、跨连接 WebSocket 续接和批量图片作业仍需原服务。不能将旧 PostgreSQL 连接串写进本服务的 database 字段。
 
 ## 本地启动
 
@@ -112,6 +112,27 @@ cache_creation_input_token_cost = 0.00000125
 per_request = 0.0
 ```
 
+## Stripe 余额充值
+
+默认关闭。当前实现仅处理美元余额充值，支持银行卡 PaymentIntent、主动查单、取消未支付订单和签名回调。没有退款、争议处理、订阅商品或自动补单。仅通过本地模拟服务验证，未连接 Stripe 实际环境。不建议直接上线收款。
+
+在独立测试环境的配置文件末尾添加以下表。通过环境变量传入 `SUB2API_STRIPE_SECRET`、`SUB2API_STRIPE_PUBLIC` 和 `SUB2API_STRIPE_WEBHOOK`。测试和实收必须使用不同数据库。首次启用会固定数据库的支付模式，后续模式不符将拒绝启动。测试支付也会增加本地可用余额，切勿连接真实计费上游。
+
+```toml
+[stripe]
+live = false
+min_cents = 100
+max_cents = 10000
+```
+
+1. 普通用户登录后，使用会话令牌访问 `GET /api/v1/payment/config`。金额范围配置以美分为单位。下单请求中的 amount 为美元，最多两位小数。
+2. 调用 `POST /api/v1/payment/orders`，请求体为 `{"payment_type":"stripe","order_type":"balance","amount":5.25}`。请求头传入唯一的 `Idempotency-Key`，建议使用 UUID。同一用户重试同一订单要复用该值。每用户一小时最多创建 20 笔新订单。上游创建结果未知时可在 23 小时内用原键重试，超过后需要人工核对。
+3. 由集成方的支付页面用返回的 client_secret 和公钥完成确认。不要在网关收集卡号或记录 client_secret。内置控制台未集成银行卡输入组件。
+4. 将对应测试端点指向 `POST /api/v1/payment/webhook/stripe`，接收 `payment_intent.succeeded` 和 `payment_intent.canceled`。校验原始请求体、签名和五分钟时间窗，再核对模式、订单号、上游 ID、币种、金额与实收金额。成功入账与审计在同一事务中写入。失败的付款尝试可继续使用待支付订单。
+5. `POST /api/v1/payment/orders/verify` 使用 `{"order_id":"..."}` 向 Stripe 主动查单。也可用 `GET /api/v1/payment/orders/my`、`GET /api/v1/payment/orders/{id}` 和 `POST /api/v1/payment/orders/{id}/cancel` 管理本人的订单。管理员可以查看 `GET /api/v1/admin/payment/orders`、`GET /api/v1/admin/payment/dashboard`。
+
+参考 [PaymentIntent](https://docs.stripe.com/api/payment_intents/create)、[幂等请求](https://docs.stripe.com/api/idempotent_requests) 和 [Webhook 签名](https://docs.stripe.com/webhooks)。
+
 ## 管理接口
 
 管理令牌和登录会话均通过 Bearer 传递，不能作为网关推理密钥。普通用户会话有效期 24 小时。控制台只保存在当前页面内存中。列表支持 page 和 page_size，单页最多 100 条，控制台展示前 100 条。管理接口成功响应采用 code、message、data 结构。
@@ -124,7 +145,13 @@ per_request = 0.0
 | 订阅、兑换 | `GET /api/v1/subscriptions`、`POST /api/v1/redeem`、`GET /api/v1/redeem/history` |
 | 用户管理 | `GET/POST /api/v1/admin/users`、`GET/PUT /api/v1/admin/users/{id}`、`POST /api/v1/admin/users/{id}/balance` |
 | 账号、分组、发码、订阅 | `GET /api/v1/admin/accounts`、`GET /api/v1/admin/groups/all`、`POST /api/v1/admin/redeem-codes/generate`、`POST /api/v1/admin/subscriptions/assign` |
+| 站点统计 | `GET /api/v1/admin/dashboard/stats`，UTC 自然日，预留与实扣分开统计 |
+| 操作审计 | `GET /api/v1/admin/audit-logs` 和 `/api/v1/admin/audit-logs/{id}`，列表可按 user_id、action 过滤 |
 | 网关密钥自查 | `GET /v1/usage?days=7`、`GET /v1/sub2api/billing?include=group` |
+
+用户、余额、订阅、兑换码、订单和密钥的主要变更与审计记录在同一事务中写入。审计中的 actor_id 为 0 表示系统，为 1 表示管理员。日志不包含明文密钥、密码、完整兑换码、支付凭据或请求正文。
+
+登录按直连 IP 每分钟最多 60 次，同一 IP 和邮箱组合最多 10 次。每用户每分钟可尝试兑换 20 次，支付创建、查单和取消合计最多 30 次。启用 Redis 后多节点共用计数，单节点默认使用本地计数。反向代理后的多个用户会共享代理地址的登录限制。
 
 ## 构建与验证
 

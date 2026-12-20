@@ -11,6 +11,7 @@ use url::Url;
 pub struct Config {
     pub listen: SocketAddr,
     pub database: String,
+    pub stripe: Option<crate::stripe::Settings>,
     pub redis_namespace: Option<String>,
     #[serde(default = "pool_size")]
     pub database_pool_size: u32,
@@ -160,7 +161,7 @@ impl Config {
                                 && a.refresh.is_none(),
                         None => !a.secret_env.is_empty(),
                     }
-                    && a.secret_env != "SUB2API_ADMIN_TOKEN",
+                    && provider_variable(&a.secret_env),
                 "invalid account concurrency or credential"
             );
             let url = endpoint(&a.base_url)?;
@@ -254,4 +255,12 @@ fn endpoint(s: &str) -> Result<Url> {
         "use HTTPS or loopback HTTP without URL credentials, query or fragment"
     );
     Ok(url)
+}
+
+pub fn provider_variable(name: &str) -> bool {
+    !name.starts_with("SUB2API_STRIPE_")
+        && !matches!(
+            name,
+            "SUB2API_ADMIN_TOKEN" | "SUB2API_DATABASE_URL" | "SUB2API_REDIS_URL"
+        )
 }

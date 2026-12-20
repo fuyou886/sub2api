@@ -48,7 +48,10 @@ impl Credentials {
         let mut client_secret = None;
         if let Some(refresh) = &account.refresh {
             if let Some(name) = &refresh.client_secret_env {
-                ensure!(name != "SUB2API_ADMIN_TOKEN", "invalid client_secret_env");
+                ensure!(
+                    crate::config::provider_variable(name),
+                    "invalid client_secret_env"
+                );
                 client_secret = Some(secret(name).context("missing OAuth client secret")?);
             }
             if let Some(path) = &refresh.rotation_file

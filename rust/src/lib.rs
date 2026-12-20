@@ -5,10 +5,12 @@ mod db;
 mod error;
 mod export;
 mod gateway;
+mod limits;
 mod oauth;
 mod panel;
 mod protocol;
 mod realtime;
+mod stripe;
 mod usage;
 
 use anyhow::{Context, Result, ensure};
@@ -35,10 +37,12 @@ struct Service {
     config: Config,
     db: Db,
     cluster: Option<cluster::Cluster>,
+    stripe: Option<stripe::Stripe>,
     admin: [u8; 32],
     client: reqwest::Client,
     pool: Vec<Runtime>,
     next: AtomicU64,
+    limits: limits::Limits,
     hashing: Arc<Semaphore>,
 }
 struct Runtime {
@@ -95,16 +99,23 @@ pub async fn application(
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(60))
         .build()?;
+    let stripe = config
+        .stripe
+        .as_ref()
+        .map(|cfg| stripe::Stripe::new(cfg, &secret))
+        .transpose()?;
     let db = Db::open(&config, &secret).await?;
     let cluster = cluster::Cluster::connect(&config, &secret).await?;
     let state = Arc::new(Service {
         cluster,
+        stripe,
         config,
         db,
         admin: hash(&admin),
         client,
         pool,
         next: AtomicU64::new(0),
+        limits: limits::Limits::default(),
         hashing: Arc::new(Semaphore::new(3)),
     });
     const CSP: &str =

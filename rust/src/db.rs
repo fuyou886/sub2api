@@ -112,6 +112,9 @@ impl Db {
             sqlx::raw_sql(include_str!("postgres.sql"))
                 .execute(&mut *tx)
                 .await?;
+            sqlx::raw_sql(include_str!("operations.sql"))
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
             db.heartbeat()
                 .await
@@ -143,9 +146,24 @@ impl Db {
             sqlx::raw_sql(include_str!("schema.sql"))
                 .execute(&db.pool)
                 .await?;
+            sqlx::raw_sql(include_str!("operations.sql"))
+                .execute(&db.pool)
+                .await?;
             query("UPDATE requests SET status=499,cost=0 WHERE status=0")
                 .execute(&db.pool)
                 .await?;
+        }
+        if let Some(settings) = &config.stripe {
+            let live = i64::from(settings.live);
+            query("INSERT INTO payment_mode(singleton,live) VALUES(1,$1) ON CONFLICT(singleton) DO NOTHING")
+                .bind(live).execute(&db.pool).await?;
+            let mode: i64 = query_scalar("SELECT live FROM payment_mode WHERE singleton=1")
+                .fetch_one(&db.pool)
+                .await?;
+            ensure!(
+                mode == live,
+                "use separate databases for test and live payments"
+            );
         }
         Ok(db)
     }

@@ -155,6 +155,14 @@ pub(super) async fn create(
     .fetch_one(&mut *tx)
     .await?;
     let mut data = detail(&mut tx, user.id, id).await?;
+    audit(
+        &mut tx,
+        user.id,
+        user.id,
+        "key.created",
+        json!({"key_id":id}),
+    )
+    .await?;
     tx.commit().await?;
     data["key"] = json!(secret);
     Ok(success(data))
@@ -183,6 +191,14 @@ pub(super) async fn update(
     query("UPDATE api_keys SET policy=$1,used=CASE WHEN $2 THEN 0 ELSE used END WHERE id=$3 AND user_id=$4 AND deleted=0")
         .bind(policy).bind(reset).bind(id).bind(user.id).execute(&mut *tx).await?;
     let data = detail(&mut tx, user.id, id).await?;
+    audit(
+        &mut tx,
+        user.id,
+        user.id,
+        "key.updated",
+        json!({"key_id":id}),
+    )
+    .await?;
     tx.commit().await?;
     Ok(success(data))
 }
@@ -191,15 +207,26 @@ pub(super) async fn remove(
     Extension(user): Extension<User>,
     Path(id): Path<i64>,
 ) -> Reply {
+    let mut tx = app.db.pool.begin().await?;
+    app.db.lock_user(&mut tx, user.id).await?;
     if query("UPDATE api_keys SET deleted=1 WHERE id=$1 AND user_id=$2 AND deleted=0")
         .bind(id)
         .bind(user.id)
-        .execute(&app.db.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected()
         == 0
     {
         return Err(MISSING);
     }
+    audit(
+        &mut tx,
+        user.id,
+        user.id,
+        "key.deleted",
+        json!({"key_id":id}),
+    )
+    .await?;
+    tx.commit().await?;
     Ok(success(Value::Null))
 }

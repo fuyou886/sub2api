@@ -17,6 +17,11 @@ use std::{
 use sub2api::{Config, application};
 use tokio::net::TcpListener;
 
+#[path = "service/operations.rs"]
+mod operations;
+#[path = "service/payment.rs"]
+mod payment;
+
 const ADMIN: &str = "admin-local-integration-test-value-123456";
 const SSE: &str =
     "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
@@ -140,6 +145,9 @@ impl Fixture {
         Self::configured(false).await
     }
     async fn configured(cluster: bool) -> Self {
+        Self::with_options(cluster, cluster).await
+    }
+    async fn with_options(cluster: bool, stripe: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -150,6 +158,7 @@ impl Fixture {
             upstream(u, h, b)
         };
         let provider = Router::new()
+            .merge(payment::routes())
             .route(
                 "/v1/responses",
                 axum::routing::get(socket_provider).post(handler.clone()),
@@ -231,6 +240,13 @@ per_request=1.0
                 uuid::Uuid::new_v4(),
                 text.replace(dir.path().join("test.db").to_str().unwrap(), "postgres")
                     .replace("priority=1", "priority=1\nconcurrency=1")
+            )
+        } else {
+            text
+        };
+        let text = if stripe {
+            format!(
+                "{text}\n[stripe]\nlive=false\nmin_cents=50\nmax_cents=10000\nmock_server='{address}'\n"
             )
         } else {
             text
@@ -753,6 +769,9 @@ async fn native_text_models_also_serve_chat_clients() {
 async fn test_router(text: &str) -> Router {
     application(Config::parse(text).unwrap(), |k| match k {
         "SUB2API_ADMIN_TOKEN" => Some(ADMIN.to_string()),
+        "SUB2API_STRIPE_SECRET" => Some("sk_test_local_fixture_only".to_owned()),
+        "SUB2API_STRIPE_PUBLIC" => Some("pk_test_local_fixture_only".to_owned()),
+        "SUB2API_STRIPE_WEBHOOK" => Some(payment::HOOK.to_owned()),
         "SUB2API_DATABASE_URL" => std::env::var("TEST_POSTGRES_URL").ok(),
         "SUB2API_REDIS_URL" => std::env::var("TEST_REDIS_URL").ok(),
         _ => Some(format!("provider-{k}")),
@@ -896,6 +915,9 @@ async fn two_nodes_share_policy_cooldowns_and_admission() {
         ok(second_get("/v1/usage", &other)).await["usage"]["total"]["cost"],
         1.04
     );
+    payment::concurrent_credit(&first, session, &second).await;
+    operations::limit(&first, &second).await;
+    operations::verify_audit(&first).await;
     ok(client
         .put(format!("{second}/api/v1/admin/users/{owner}"))
         .bearer_auth(ADMIN)

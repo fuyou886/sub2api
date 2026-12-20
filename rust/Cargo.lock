@@ -2100,6 +2100,8 @@ dependencies = [
  "bytes",
  "chrono",
  "futures-util",
+ "hex",
+ "hmac",
  "ipnet",
  "multer",
  "redis",

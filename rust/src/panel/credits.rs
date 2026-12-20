@@ -36,6 +36,14 @@ pub(super) async fn balance(
         .execute(&mut *tx)
         .await?;
     let data = user_data(&mut tx, id).await?;
+    audit(
+        &mut tx,
+        1,
+        id,
+        "balance.adjusted",
+        json!({"before":dollars(old),"after":dollars(new),"operation":input.operation}),
+    )
+    .await?;
     tx.commit().await?;
     Ok(success(data))
 }
@@ -69,6 +77,14 @@ pub(super) async fn assign(State(app): State<App>, Json(input): Json<Assign>) ->
     query("INSERT INTO subscriptions(user_id,group_id,expires,daily_limit) VALUES($1,$2,$3,$4)
             ON CONFLICT(user_id,group_id) DO UPDATE SET expires=excluded.expires,daily_limit=excluded.daily_limit")
         .bind(input.user_id).bind(group).bind(expires).bind(micros(input.daily_limit)).execute(&mut *tx).await?;
+    audit(
+        &mut tx,
+        1,
+        input.user_id,
+        "subscription.assigned",
+        json!({"group_id":group,"expires":iso(expires),"daily_limit":input.daily_limit}),
+    )
+    .await?;
     tx.commit().await?;
     Ok(success(
         json!({"user_id":input.user_id,"group_id":group,"expires_at":iso(expires),"daily_limit":input.daily_limit}),
@@ -120,6 +136,14 @@ pub(super) async fn generate(State(app): State<App>, Json(input): Json<Batch>) -
             .await?;
         items.push(json!({"code":code,"value":input.value,"type":"balance"}));
     }
+    audit(
+        &mut tx,
+        1,
+        1,
+        "codes.generated",
+        json!({"quantity":input.count,"value":input.value}),
+    )
+    .await?;
     tx.commit().await?;
     Ok(success(json!(items)))
 }
@@ -132,6 +156,7 @@ pub(super) async fn redeem(
     Extension(user): Extension<User>,
     Json(input): Json<Code>,
 ) -> Reply {
+    app.throttle(&format!("redeem:{}", user.id), 20).await?;
     let mut tx = app.db.pool.begin().await?;
     app.db.lock_user(&mut tx, user.id).await?;
     let amount:i64=query_scalar("UPDATE redeem_codes SET redeemed_by=$1,redeemed_at=$2 WHERE digest=$3 AND redeemed_by IS NULL RETURNING amount")
@@ -149,6 +174,14 @@ pub(super) async fn redeem(
         return Err(bad("Balance limit reached"));
     }
     let profile = user_data(&mut tx, user.id).await?;
+    audit(
+        &mut tx,
+        user.id,
+        user.id,
+        "code.redeemed",
+        json!({"credit":dollars(amount)}),
+    )
+    .await?;
     tx.commit().await?;
     Ok(success(
         json!({"type":"balance","value":dollars(amount),"balance":profile["balance"]}),

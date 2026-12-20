@@ -7,7 +7,7 @@ use crate::{
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
@@ -21,6 +21,8 @@ use subtle::ConstantTimeEq;
 
 mod credits;
 mod keys;
+mod operations;
+mod payment;
 
 pub fn routes(app: App) -> Router<App> {
     let protected = Router::new()
@@ -41,10 +43,12 @@ pub fn routes(app: App) -> Router<App> {
         .route("/subscriptions/active", get(credits::active))
         .route("/redeem", post(credits::redeem))
         .route("/redeem/history", get(credits::history))
+        .merge(payment::routes())
         .merge(admin_routes())
         .route_layer(middleware::from_fn_with_state(app, authenticate));
     protected
         .route("/auth/login", post(login))
+        .route("/payment/webhook/stripe", post(payment::webhook))
         .layer(DefaultBodyLimit::max(64 * 1024))
 }
 async fn require_admin(
@@ -66,6 +70,8 @@ fn admin_routes() -> Router<App> {
         .route("/admin/groups/all", get(groups))
         .route("/admin/redeem-codes/generate", post(credits::generate))
         .route("/admin/subscriptions/assign", post(credits::assign))
+        .merge(payment::admin())
+        .merge(operations::routes())
         .route_layer(middleware::from_fn(require_admin))
 }
 
@@ -166,10 +172,21 @@ struct Login {
     email: String,
     password: String,
 }
-async fn login(State(app): State<App>, Json(input): Json<Login>) -> Reply {
+async fn login(
+    State(app): State<App>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    Json(input): Json<Login>,
+) -> Reply {
+    let ip = addr.ip().to_canonical();
+    app.throttle(&format!("login:{ip}"), 60).await?;
     if input.email.len() > 254 || input.password.len() > 512 {
         return Err(AUTH);
     }
+    app.throttle(
+        &format!("login:{ip}:{}", input.email.trim().to_lowercase()),
+        10,
+    )
+    .await?;
     let permit = app.hashing.clone().try_acquire_owned().map_err(|_| BUSY)?;
     let (id, encoded): (i64, String) = query_as(
         "SELECT id,password FROM users WHERE lower(email)=$1 AND active=1 AND password IS NOT NULL",
@@ -283,6 +300,7 @@ async fn create_user(State(app): State<App>, Json(input): Json<NewUser>) -> Repl
     .await?
     .ok_or(Error(StatusCode::CONFLICT, "Email already exists"))?;
     let data = user_data(&mut tx, id).await?;
+    audit(&mut tx,1,id,"user.created",json!({"initial_balance":balance,"group_id":data["group_id"],"concurrency":data["concurrency"]})).await?;
     tx.commit().await?;
     Ok(success(data))
 }
@@ -330,6 +348,7 @@ async fn update_user(
             .await?;
     }
     let data = user_data(&mut tx, id).await?;
+    audit(&mut tx,1,id,"user.updated",json!({"status":data["status"],"group_id":data["group_id"],"concurrency":data["concurrency"]})).await?;
     tx.commit().await?;
     Ok(success(data))
 }
@@ -414,4 +433,17 @@ async fn stats(State(app): State<App>, Extension(user): Extension<User>) -> Repl
     Ok(success(
         json!({"total_requests":requests,"total_tokens":tokens,"total_actual_cost":dollars(cost),"today_requests":today}),
     ))
+}
+
+async fn audit(
+    tx: &mut AnyConnection,
+    actor: i64,
+    subject: i64,
+    action: &str,
+    details: Value,
+) -> Result<()> {
+    query("INSERT INTO audit_events(id,actor,subject,action,details,created) VALUES($1,$2,$3,$4,$5,$6)")
+        .bind(uuid::Uuid::new_v4().to_string()).bind(actor).bind(subject).bind(action)
+        .bind(details.to_string()).bind(now()).execute(tx).await?;
+    Ok(())
 }
