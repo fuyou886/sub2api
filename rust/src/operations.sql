@@ -33,3 +33,8 @@ CREATE TABLE IF NOT EXISTS payment_mode (
     singleton BIGINT PRIMARY KEY CHECK(singleton=1),
     live BIGINT NOT NULL CHECK(live IN (0,1))
 );
+CREATE TABLE IF NOT EXISTS submitted_forms (
+    nonce TEXT PRIMARY KEY,
+    expires BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS form_expiry ON submitted_forms(expires);

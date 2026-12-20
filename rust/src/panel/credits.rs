@@ -3,8 +3,8 @@ use super::*;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Adjustment {
-    operation: String,
-    balance: f64,
+    pub(super) operation: String,
+    pub(super) balance: f64,
 }
 pub(super) async fn balance(
     State(app): State<App>,
@@ -51,11 +51,11 @@ pub(super) async fn balance(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Assign {
-    user_id: i64,
-    group_id: i64,
-    validity_days: i64,
+    pub(super) user_id: i64,
+    pub(super) group_id: i64,
+    pub(super) validity_days: i64,
     #[serde(default)]
-    daily_limit: f64,
+    pub(super) daily_limit: f64,
 }
 pub(super) async fn assign(State(app): State<App>, Json(input): Json<Assign>) -> Reply {
     if app.config.group(input.group_id).is_none()
@@ -114,9 +114,9 @@ async fn plans(app: App, user: User, active: bool) -> Reply {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Batch {
-    count: u32,
-    r#type: String,
-    value: f64,
+    pub(super) count: u32,
+    pub(super) r#type: String,
+    pub(super) value: f64,
 }
 pub(super) async fn generate(State(app): State<App>, Json(input): Json<Batch>) -> Reply {
     if !(1..=100).contains(&input.count)
@@ -149,7 +149,7 @@ pub(super) async fn generate(State(app): State<App>, Json(input): Json<Batch>) -
 }
 #[derive(Deserialize)]
 pub(super) struct Code {
-    code: String,
+    pub(super) code: String,
 }
 pub(super) async fn redeem(
     State(app): State<App>,

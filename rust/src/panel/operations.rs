@@ -8,11 +8,11 @@ pub(super) fn routes() -> Router<App> {
 }
 
 #[derive(Deserialize)]
-struct Filter {
-    page: Option<i64>,
-    page_size: Option<i64>,
-    user_id: Option<i64>,
-    action: Option<String>,
+pub(super) struct Filter {
+    pub(super) page: Option<i64>,
+    pub(super) page_size: Option<i64>,
+    pub(super) user_id: Option<i64>,
+    pub(super) action: Option<String>,
 }
 fn event(r: &AnyRow) -> Result<Value> {
     let details: Value =
@@ -23,7 +23,7 @@ fn event(r: &AnyRow) -> Result<Value> {
         "action":r.try_get::<String,_>("action")?,"details":details}),
     )
 }
-async fn logs(State(app): State<App>, Query(filter): Query<Filter>) -> Reply {
+pub(super) async fn logs(State(app): State<App>, Query(filter): Query<Filter>) -> Reply {
     let user = filter.user_id.unwrap_or(0);
     let action = filter.action.unwrap_or_default();
     if user < 0 || (!action.is_empty() && !crate::config::segment(&action)) {
@@ -59,7 +59,7 @@ async fn log(State(app): State<App>, Path(id): Path<String>) -> Reply {
         .await?;
     Ok(success(event(&row)?))
 }
-async fn dashboard(State(app): State<App>) -> Reply {
+pub(super) async fn dashboard(State(app): State<App>) -> Reply {
     let today = now() / 86400 * 86400;
     let r=query("SELECT
         (SELECT count(*) FROM users WHERE id<>1) AS total_users,

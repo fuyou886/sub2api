@@ -23,6 +23,7 @@ mod credits;
 mod keys;
 mod operations;
 mod payment;
+pub(crate) mod web;
 
 pub fn routes(app: App) -> Router<App> {
     let protected = Router::new()
@@ -102,7 +103,7 @@ async fn authenticate(State(app): State<App>, mut req: Request, next: Next) -> R
     } else {
         let (id, group) = query_as(
             "SELECT u.id,u.group_id FROM sessions s JOIN users u ON u.id=s.user_id
-            WHERE s.digest=$1 AND s.expires>$2 AND u.active=1",
+            WHERE s.digest=$1 AND s.expires>$2 AND u.active=1 AND u.id<>1",
         )
         .bind(digest.to_vec())
         .bind(now())

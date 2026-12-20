@@ -6,6 +6,7 @@ license = "LGPL-3.0-only"
 publish = false
 
 [dependencies]
+maud = "0.27"
 async-stream = "0.3"
 axum = { version = "0.8", features = ["ws"] }
 bytes = "1"

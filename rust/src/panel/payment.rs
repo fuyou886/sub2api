@@ -254,7 +254,7 @@ async fn settle(app: &App, id: &str, pi: &Intent) -> Result<Order> {
     Ok(current)
 }
 
-async fn refresh(app: App, user: User, id: String, cancel: bool) -> Reply {
+pub(super) async fn refresh(app: App, user: User, id: String, cancel: bool) -> Reply {
     let p = provider(&app)?;
     app.throttle(&format!("payment:{}", user.id), 30).await?;
     let order = Order::load(&app.db, user.id, &id).await?;
@@ -301,7 +301,7 @@ async fn show(
 ) -> Reply {
     Ok(success(Order::load(&app.db, user.id, &id).await?.view()))
 }
-async fn list(
+pub(super) async fn list(
     State(app): State<App>,
     Extension(user): Extension<User>,
     Query(page): Query<Page>,

@@ -17,6 +17,8 @@ use std::{
 use sub2api::{Config, application};
 use tokio::net::TcpListener;
 
+#[path = "service/console.rs"]
+mod console;
 #[path = "service/operations.rs"]
 mod operations;
 #[path = "service/payment.rs"]
@@ -918,6 +920,7 @@ async fn two_nodes_share_policy_cooldowns_and_admission() {
     payment::concurrent_credit(&first, session, &second).await;
     operations::limit(&first, &second).await;
     operations::verify_audit(&first).await;
+    console::forms(&first, &second).await;
     ok(client
         .put(format!("{second}/api/v1/admin/users/{owner}"))
         .bearer_auth(ADMIN)

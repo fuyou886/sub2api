@@ -118,33 +118,14 @@ pub async fn application(
         limits: limits::Limits::default(),
         hashing: Arc::new(Semaphore::new(3)),
     });
-    const CSP: &str =
-        "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
     Ok(Router::new()
-        .route(
-            "/",
-            get(|| async {
-                (
-                    [(header::CONTENT_SECURITY_POLICY, CSP)],
-                    axum::response::Html(include_str!("../web/index.html")),
-                )
-            }),
-        )
+        .merge(panel::web::routes())
         .route(
             "/logo.svg",
             get(|| async {
                 (
                     [(header::CONTENT_TYPE, "image/svg+xml")],
                     include_str!("../../assets/logo.svg"),
-                )
-            }),
-        )
-        .route(
-            "/console.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../web/console.js"),
                 )
             }),
         )
